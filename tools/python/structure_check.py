@@ -872,4 +872,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The report holds `→` and `—`. Piped (a hook, a file) on Windows, Python encodes stdout in the
+    # console's code page, which may not have them, and the print raised instead of reporting.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
     sys.exit(main())

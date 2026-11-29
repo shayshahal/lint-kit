@@ -4,6 +4,37 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+Fixes from running `lint-kit check --full` on JewelryX's dev branch, where each made the branch
+look worse than it is:
+
+- **ESLint reads the project's Svelte config.** It compiled `.svelte` files with Svelte's
+  defaults, so a project with `experimental.async` got a `svelte/valid-compile` error for every
+  top-level `await` (78 on JewelryX). The config is loaded with `@sveltejs/load-config`, as
+  svelte-check loads it.
+- **mypy for a project set up for mypy.** `typecheck` ran pyright on every Python project; on a
+  backend configured for mypy with the pydantic plugin that was 5,260 errors where mypy finds none.
+  pyright stays the default, and wins when both are configured.
+- **No svelte-check at a workspace root whose `tsconfig.json` only lists references.** It had
+  nothing of its own to check and reported errors in lint-kit's own Svelte types.
+- **Generated files (`*.gen.*`) are not linted.**
+- A project with nothing left to lint after the ignores no longer fails with "oxlint did not run".
+- **`secret-scanning` on a large branch.** `gitleaks-check.mjs` read `git ls-files` through a 1 MB
+  buffer (dev's list is 2.2 MB), then diffed the whole branch with binaries forced to text, which
+  passed the 512 MB a Node string can hold. It now diffs only the files with a finding, 100 at a
+  time. A file renamed on the branch then counts as all added lines, so an inherited secret in it
+  is reported as introduced: the safe direction for a wrong guess. Repositories that ran `init
+  --sets secret-scanning` have their own copy of the script; run `init` again to update it.
+- **Installed packages in a Windows virtual environment are not scanned for secrets.** Gitleaks'
+  defaults skip `venv/lib/python3.x/` but not `.venv/Lib/site-packages/`, uv's layout on Windows:
+  122 findings in botocore's and numpy's example data on JewelryX. `init` leaves an existing
+  `tools/security/gitleaks.toml` as it is, so a repository that has one adds the new `[[allowlists]]`
+  entry by hand.
+- **`structure_check.py` and `fastapi_rules.py` print their report when stdout is not UTF-8.**
+  Piped on Windows (a hook, a file), Python wrote the console's code page and the `→` in a
+  regression line raised instead of printing.
+
 ## 0.6.0
 
 `lint-kit check` gains three sets from anti-slop's selection: tests that prove nothing, code that

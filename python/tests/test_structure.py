@@ -8,6 +8,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 
 import pytest
 from structure_check import (
@@ -110,6 +111,21 @@ def test_a_function_that_crosses_the_limit_or_grows_past_it_fails(repo, capsys):
     assert code == 1
     assert "near: complexity 9 → 11, over the max of 10" in out
     assert "over: complexity 13 → 14, already over 10 and grew" in out
+
+
+def test_the_report_prints_when_stdout_is_not_utf8(repo):
+    """Piped to a file or a hook on Windows, Python writes in the console's code page (cp1255, ...),
+    which has no `→`: the report crashed instead of printing."""
+    setup, commit = repo
+    setup({"app/a.py": branchy("near", 8)})
+    commit({"app/a.py": branchy("near", 10)})
+    script = pathlib.Path(__file__).resolve().parents[2] / "tools" / "python" / "structure_check.py"
+    env = {**os.environ, "PYTHONIOENCODING": "cp1255"}
+    done = subprocess.run(
+        [sys.executable, str(script), "--base", "main"], capture_output=True, env=env, check=False
+    )
+    assert done.returncode == 1, done.stderr.decode("utf-8", "replace")
+    assert "near: complexity 9 → 11" in done.stdout.decode("utf-8")
 
 
 def test_the_limit_comes_from_pyproject(repo, capsys):
