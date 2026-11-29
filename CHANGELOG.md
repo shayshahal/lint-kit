@@ -4,7 +4,10 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
-## Unreleased
+## 0.5.0
+
+`lint-kit check` runs every set in one command, with nothing installed into the repository, and a
+`type-safety` set arrives for it.
 
 - **`lint-kit check`: every set in one command, without `init`.** It runs the sets from lint-kit's
   own copy of the rules and tools on any repository, writes nothing to it, and ends with a summary
