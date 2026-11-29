@@ -154,7 +154,8 @@ def load_settings(pyproject: pathlib.Path) -> Settings:
     )
     # FASTAPI_RULES_APP stands in for the table's app when a project has not written one, so a
     # runner that found the package itself can check a project that was never configured.
-    return Settings(app=table.get("app", os.environ.get("FASTAPI_RULES_APP", "app")), dependencies=deps)
+    app = table.get("app", os.environ.get("FASTAPI_RULES_APP", "app"))
+    return Settings(app=app, dependencies=deps)
 
 
 def unclassified(pyproject: pathlib.Path) -> tuple[list[str], list[str]]:
