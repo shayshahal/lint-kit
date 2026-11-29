@@ -23,6 +23,8 @@
  *
  * It only adds and updates: a re-run copies the tools again and adds what is missing; turning a
  * set off is done by hand.
+ *
+ * lint-kit check runs the same checks from this checkout instead, without init (bin/check.js).
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -43,6 +45,12 @@ export const SETS = {
 	prose: { kind: 'eslint', about: 'inflated vocabulary in comments, and // comments that should be JSDoc (ask for it)' },
 	vitest: { kind: 'eslint', about: 'focused tests and unawaited async assertions in the project tests (Vitest, ask for it)' },
 	'slop-patterns': { kind: 'oxlint', about: 'a function that only forwards its arguments, and assertions that discard a type (oxlint)' },
+	// Only `lint-kit check` runs it: its rules need type information (tsrs), which a repository's
+	// own oxlint run does not have unless it installs and enables a backend itself.
+	'type-safety': {
+		kind: 'check',
+		about: 'unhandled promises, thrown non-errors, non-exhaustive switches, @ts-ignore (oxlint, type-aware; lint-kit check only)',
+	},
 	fastapi: { kind: 'python', about: 'FastAPI rules ruff lacks, as a flake8 plugin (FAP001-017)' },
 	typecheck: { kind: 'typecheck', about: 'svelte-check --tsgo and pyright before each push (lefthook)' },
 	structure: {
@@ -59,7 +67,7 @@ export const SETS = {
 	},
 };
 /** The JS project dependency each ESLint set is for. */
-const ESLINT_FOR = {
+export const ESLINT_FOR = {
 	'svelte-skills': (deps) => 'svelte' in deps,
 	'untranslated-text': (deps) => '@inlang/paraglide-js' in deps,
 	'tailwind-patterns': (deps) => 'tailwindcss' in deps,
@@ -75,7 +83,7 @@ const ESLINT_FOR = {
  * Sets a dependency never selects: they are a taste, so a repository asks for them by name and
  * keeps them on a re-run. `detect` only offers one that is already installed.
  */
-const OPT_IN = new Set(['prose', 'vitest', 'secret-scanning', 'policy-guard']);
+export const OPT_IN = new Set(['prose', 'vitest', 'secret-scanning', 'policy-guard']);
 const ESLINT_PEERS = ['eslint', 'eslint-plugin-svelte', 'svelte-eslint-parser', '@typescript-eslint/parser'];
 /**
  * A set's copied module can import a package the shared parser setup does not: the vitest set
@@ -97,27 +105,29 @@ export function eslintPeers(sets) {
 	return [...new Set([...ESLINT_PEERS, ...sets.flatMap((s) => ESLINT_PEERS_FOR[s] ?? [])])];
 }
 /** The JS project dependency each oxlint set is for. */
-const OXLINT_FOR = {
+export const OXLINT_FOR = {
 	'slop-patterns': (deps) => 'oxlint' in deps,
 };
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
 	const args = { command: argv[0], yes: false, install: true };
 	for (let i = 1; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--yes' || a === '-y') args.yes = true;
 		else if (a === '--no-install') args.install = false;
 		else if (a === '--sets') args.sets = argv[++i].split(',').filter(Boolean);
+		else if (a === '--skip') args.skip = argv[++i].split(',').filter(Boolean);
+		else if (a === '--full') args.full = true;
 		else if (a === '--cwd') args.cwd = argv[++i];
 		else if (a === '--base') args.base = argv[++i];
 		else throw new Error(`unknown option ${a}`);
 	}
-	for (const s of args.sets ?? []) if (!SETS[s]) throw new Error(`unknown set ${s}; one of ${Object.keys(SETS)}`);
+	for (const s of [...(args.sets ?? []), ...(args.skip ?? [])]) if (!SETS[s]) throw new Error(`unknown set ${s}; one of ${Object.keys(SETS)}`);
 	return args;
 }
 
 /** A file's text with LF line endings (a Windows checkout has CRLF), or null. */
-const read = (file) => (file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') : null);
+export const read = (file) => (file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') : null);
 /** Write `text` (LF) to `file`, in the line endings the file already has. */
 function write(file, text) {
 	const crlf = fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('\r\n');
@@ -141,14 +151,14 @@ function pathPresent(target) {
 	}
 }
 const say = (msg) => console.log(msg);
-const posix = (p) => p.replace(/\\/g, '/');
+export const posix = (p) => p.replace(/\\/g, '/');
 /** `to` relative to `from`, with slashes; '.' for the same folder. */
 const rel = (from, to) => posix(path.relative(from, to)) || '.';
-const where = (project) => project.rel || '.';
+export const where = (project) => project.rel || '.';
 
 // ── projects ────────────────────────────────────────────────────────────────────
 
-function gitRoot(cwd) {
+export function gitRoot(cwd) {
 	for (let dir = cwd; ; dir = path.dirname(dir)) {
 		if (fs.existsSync(path.join(dir, '.git'))) return dir;
 		if (path.dirname(dir) === dir) return null;
@@ -223,14 +233,14 @@ export function findProjects(repo) {
 	return { js, py, workspace: globs !== null };
 }
 
-const isFastapi = (py) => /["']fastapi/i.test(py.text) || FASTAPI_TABLE.test(py.text);
+export const isFastapi = (py) => /["']fastapi/i.test(py.text) || FASTAPI_TABLE.test(py.text);
 
 /** The folders fallow runs in: the workspace root, or each project without one. */
-const fallowRoots = (projects) =>
+export const fallowRoots = (projects) =>
 	projects.workspace ? projects.js.filter((p) => p.rel === '') : projects.js;
 
 /** Step names: `base` alone for one project, `base-<folder>` for each of several. */
-function stepNames(base, list) {
+export function stepNames(base, list) {
 	const short = (p) => (p.rel ? path.posix.basename(p.rel) : 'root');
 	const clash = new Set(list.map(short).filter((s, i, all) => all.indexOf(s) !== i));
 	return new Map(
@@ -255,7 +265,7 @@ function hookScriptText(repo) {
 }
 
 /** What is there already, so a re-run keeps it on. */
-function installed(repo, projects) {
+export function installed(repo, projects) {
 	const hooks = read(lefthookFile(repo)?.file) ?? '';
 	const own = projects.js.map((p) => read(path.join(p.dir, ESLINT_RULES)) ?? '').join('\n');
 	return {
@@ -303,10 +313,11 @@ function detect(repo, projects) {
 
 async function choose(args, defaults) {
 	if (args.sets) return args.sets;
-	if (args.yes) return Object.keys(SETS).filter((s) => defaults[s]);
+	if (args.yes) return Object.keys(SETS).filter((s) => defaults[s] && SETS[s].kind !== 'check');
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	const chosen = [];
-	for (const [name, { about }] of Object.entries(SETS)) {
+	for (const [name, { about, kind }] of Object.entries(SETS)) {
+		if (kind === 'check') continue; // nothing to install: `lint-kit check` runs it
 		const hint = defaults[name] ? 'Y/n' : 'y/N';
 		const answer = (await rl.question(`? ${name} — ${about} (${hint}) `)).trim().toLowerCase();
 		if (answer ? answer.startsWith('y') : defaults[name]) chosen.push(name);
@@ -890,7 +901,7 @@ function writeOxlint(repo, project, wanted) {
 // ── lefthook ────────────────────────────────────────────────────────────────────
 
 /** The repository's lefthook config, if it has one. */
-function lefthookFile(repo) {
+export function lefthookFile(repo) {
 	const file = ['lefthook.yml', 'lefthook.yaml'].map((f) => path.join(repo, f)).find((f) => fs.existsSync(f));
 	return file ? { repo, file } : null;
 }
@@ -899,7 +910,7 @@ function lefthookFile(repo) {
  * lefthook.yml written back as it was: the yaml library folds lines over 80 characters by default,
  * which rewrites every long `run:` the project has even when the installer changes nothing.
  */
-const AS_WRITTEN = { lineWidth: 0 };
+export const AS_WRITTEN = { lineWidth: 0 };
 
 /** `root` for a lefthook step: the folder relative to the repository, with a trailing slash. */
 const lefthookRoot = (r) => (r ? `${posix(r).replace(/\/?$/, '/')}` : '');
@@ -990,10 +1001,10 @@ function editLefthook(repo, edit) {
 
 // ── fastapi ─────────────────────────────────────────────────────────────────────
 
-const FASTAPI_TABLE = /^\[tool\.fastapi-rules[\].]/m;
+export const FASTAPI_TABLE = /^\[tool\.fastapi-rules[\].]/m;
 
 /** The package that creates FastAPI(): the app setting. */
-function findApp(dir) {
+export function findApp(dir) {
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
 		if (!entry.isDirectory() || entry.name.startsWith('.') || ['node_modules', 'tests'].includes(entry.name)) continue;
 		const pkg = path.join(dir, entry.name);
@@ -1104,7 +1115,7 @@ function stepsFastapi(doc, wired) {
 // ── typecheck ───────────────────────────────────────────────────────────────────
 
 /** svelte-check's --tsgo runs TypeScript 7 (Go) beside the TypeScript 6 it loads Svelte with. */
-const TSGO = ['@typescript/native', '@typescript/native-preview'];
+export const TSGO = ['@typescript/native', '@typescript/native-preview'];
 
 function writeTypecheck(projects, doc, args) {
 	const svelte = projects.js.filter((p) => 'svelte' in p.deps);
@@ -1133,7 +1144,7 @@ function writeTypecheck(projects, doc, args) {
  * where worktree.useRelativePaths is on (a bare repository with worktrees beside it). Turning it
  * off for the step does nothing in an ordinary clone.
  */
-const RELATIVE_WORKTREES_OFF = {
+export const RELATIVE_WORKTREES_OFF = {
 	GIT_CONFIG_COUNT: '1',
 	GIT_CONFIG_KEY_0: 'worktree.useRelativePaths',
 	GIT_CONFIG_VALUE_0: 'false',
@@ -1204,7 +1215,7 @@ export function fallowConfig(ignores) {
 }
 
 /** What structure_check.py checks: the app package when there is one, else the whole folder. */
-function pythonScope(py) {
+export function pythonScope(py) {
 	const app = findApp(py.dir);
 	return fs.existsSync(path.join(py.dir, app)) ? app : '.';
 }
@@ -1332,7 +1343,7 @@ const SECRET_SCANNER = 'node tools/security/gitleaks-check.mjs';
 const SECRET_STEP = 'secret-scanning';
 const SECRET_HISTORY_SCRIPT = 'secret-scanning:history';
 /** The copies that are tool code. `gitleaks.toml` is handled apart: it is the consumer's policy. */
-const SECRET_TOOLS = ['security/gitleaks-check.mjs', 'security/gitleaks-report.mjs', 'security/gitleaks-check.md'];
+export const SECRET_TOOLS = ['security/gitleaks-check.mjs', 'security/gitleaks-report.mjs', 'security/gitleaks-check.md'];
 
 /** The branch scan run: the copied command with the resolved base when it is a plain ref. `null`
  *  means the base cannot be embedded in a shell command, so the caller prints a manual action. */
@@ -1426,7 +1437,7 @@ function writeSecretHistory(repo) {
 /** The copied command. It must run at the repository root, where the Git tree and policy are. */
 const POLICY_COMMAND = 'node tools/policy/policy-guard.mjs';
 /** The one enrollment manifest the set writes. The guard self-protects it, so it is not enrolled. */
-const POLICY_MANIFEST = 'lint-kit.policy.json';
+export const POLICY_MANIFEST = 'lint-kit.policy.json';
 /** The pre-push script name. A script is not file-filtered, so a deletion-only push still runs it. */
 const POLICY_SCRIPT = 'policy-guard.sh';
 /** The copies that are tool code, refreshed on upgrade; README.md is the command's own doc. */
@@ -1780,15 +1791,20 @@ function writePolicyGuardStep(repo, doc, base) {
 
 export async function main(argv = process.argv.slice(2)) {
 	const args = parseArgs(argv);
+	if (args.command === 'check') return (await import('./check.js')).check(args);
 	if (args.command !== 'init') {
 		say('usage: lint-kit init [--sets a,b] [--yes] [--no-install] [--base <branch>] [--cwd <dir>]');
+		say('       lint-kit check [--sets a,b] [--skip a,b] [--base <branch>] [--full] [--cwd <dir>]');
 		say(`sets: ${Object.keys(SETS).join(', ')}`);
 		return args.command ? 2 : 0;
 	}
 	const cwd = path.resolve(args.cwd ?? '.');
 	const repo = gitRoot(cwd) ?? cwd;
 	const projects = findProjects(repo);
-	const sets = await choose(args, detect(repo, projects));
+	const chosen = await choose(args, detect(repo, projects));
+	for (const s of chosen.filter((c) => SETS[c].kind === 'check'))
+		say(`→ ${s} has nothing to install: run it with lint-kit check --sets ${s}`);
+	const sets = chosen.filter((s) => SETS[s].kind !== 'check');
 	if (!sets.length) return say('nothing chosen'), 0;
 	say(`sets: ${sets.join(', ')}`);
 	say(`projects: ${[...projects.js, ...projects.py].map(where).join(', ') || 'none'}`);

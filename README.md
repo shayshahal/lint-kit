@@ -10,6 +10,9 @@ Almost nothing it leaves behind is named after it — the exception is the opt-i
 `lint-kit.policy.json` the `policy-guard` set writes — and nothing depends on this repository
 afterwards: the repository owns the copies, and only whoever runs `init` needs access here.
 
+`lint-kit check` runs the same checks in one command, with nothing installed into the
+repository: see [Check a repository](#check-a-repository).
+
 | Set | Tool | What it checks |
 | --- | --- | --- |
 | `svelte-skills` | ESLint | 22 rules: runes instead of Svelte 4 syntax, remote functions, throw-less `error()` / `redirect()`, `$state` written in `$effect` / `$derived`, `{@const}`, index and volatile `{#each}` keys… |
@@ -19,6 +22,7 @@ afterwards: the repository owns the copies, and only whoever runs `init` needs a
 | `prose` | ESLint | inflated vocabulary in comments, and `//` comments above an export or a member that should be JSDoc (opt-in) |
 | `vitest` | ESLint | `test.only` / `it.only` / `describe.only` left in the project's tests, which silently skip everything else, async assertions that are not awaited or returned, and unconditional skips (`test.skip`, `x*`, `pending()`) unless a live `test-quarantine.json` entry excuses the exact call (opt-in) |
 | `slop-patterns` | oxlint | a named function whose whole body forwards its arguments to another function, and two assertions in a row that discard a type |
+| `type-safety` | oxlint, tsrs | unhandled promises, thrown non-errors, untyped `.catch()` errors, non-exhaustive switches, `@ts-ignore`; `lint-kit check` only ([details](#check-a-repository)) |
 | `fastapi` | flake8 | FAP001–017: blocking calls reached from `async def`, Pydantic v1 config, `...` defaults, `Annotated` dependencies, router-level guards, bare status codes… |
 | `typecheck` | svelte-check, pyright | the type checkers, as lefthook pre-push steps: `svelte-check --tsgo` (TypeScript 7's Go compiler) for Svelte projects, `pyright` for Python ones |
 | `structure` | fallow, `structure_check.py` | lefthook pre-push steps that fail when a branch adds complexity, duplication, an import cycle or dead code its base did not have, and never on what was already there ([docs](docs/structure.md)) |
@@ -112,6 +116,64 @@ to add, never reported as wired.
 Options: `--sets svelte-skills,fastapi` and `--yes` skip the questions, `--no-install` writes
 files only, `--base <branch>` names the branch structure, secret-scanning and the policy guard
 compare with, `--cwd <dir>` runs it on another repository.
+
+## Check a repository
+
+Install the command once, pinned to a release, and run it in any repository:
+
+```sh
+npm i -g git+ssh://git@github.com/shayshahal/lint-kit.git#v0.4.0
+
+lint-kit check                    # every set that fits, against the branch's base
+lint-kit check --sets fastapi     # only these sets
+lint-kit check --skip typecheck   # all but these
+```
+
+The install keeps its version until you install another, so the checks do not change under you;
+re-run it with a newer tag to update. Without installing, `npx github:shayshahal/lint-kit check`
+runs the same command, at the cost of checking the package on every run.
+
+`check` runs the sets from lint-kit's own copy of the rules and tools, on any repository, with no
+`init` first. It writes nothing to the repository: no `tools/`, no config, no `node_modules`, no
+`.venv` or `uv.lock`; the one exception is the `.svelte-kit/` that `svelte-kit sync` generates
+before svelte-check, as it does in any SvelteKit build. It finds the projects as `init` does and
+picks the sets the same way, from their dependencies, plus the opt-in sets the repository already
+installed; an ESLint set needs no ESLint config or Svelte dependency, only the dependency it is
+for. Each set runs in each project it fits, and a summary lists what passed, failed or could not
+run:
+
+| Set | What `check` runs |
+| --- | --- |
+| ESLint sets | ESLint with only lint-kit's rules and the options `init` writes, on the files git knows (tracked, or untracked and not ignored). The project's own ESLint config is not read, so its other rules do not report and its plugins need not be installed. |
+| `slop-patterns` | oxlint with only the slop-patterns plugin. Named in `--sets`, it runs in every JS project, not only those that depend on oxlint. |
+| `type-safety` | Only `check` runs it; `init` has nothing to install for it. oxlint's type-aware rules, with lint-kit's [tsrs](https://oxc.rs/docs/guide/usage/typechecker) reading the types through the project's `tsconfig.json`: unhandled promises (`no-floating-promises`, `no-misused-promises`), thrown non-errors (`only-throw-error`, test files exempt), an untyped `.catch()` error (`use-unknown-in-catch-callback-variable`), a `switch` that misses a member of its union, `@ts-ignore` and an `@ts-expect-error` with no reason (`ban-ts-comment`), `eval` and a module importing itself. The rules that find defects from [@cloudflare/oxlint-config](https://github.com/cloudflare/oxlint-config): 92 findings over JewelryX's frontend packages, where the preset's assertion, `any` and import-style rules add about 4,500. In each project that depends on TypeScript. |
+| `fastapi` | flake8 with the FAP plugin, ruff's `FAST` and `ASYNC` rules, and `check-deps` when `pyproject.toml` has `[tool.fastapi-rules]`. Without that table, FAP checks the package that creates `FastAPI()`. |
+| `typecheck` | `svelte-kit sync` and svelte-check (the project's own, with `--tsgo` when it has TypeScript 7; else lint-kit's), which need the project's `node_modules`; pyright in a throwaway uv environment with the project's dependencies (from `uv.lock` when there is one). |
+| `structure` | `fallow audit` (with the config `init` would write, when the project has none) and `structure_check.py`, against the base. |
+| `secret-scanning` | `gitleaks-check.mjs` against the base, with the repository's `tools/security/gitleaks.toml` when it has one. Needs the pinned Gitleaks 8.30.1 on PATH. |
+| `policy-guard` | `policy-guard.mjs` in working-tree mode, when the repository has a `lint-kit.policy.json`. |
+
+The Python sets need `uv`. Every lint finding is an error. As in the hooks `init` wires, the
+ESLint rules report only the lines the branch added since its base, and `check` holds the oxlint
+sets to the same lines; `--full` reports every line. A disable comment that names one of the rules
+the run checks and suppresses nothing is reported too (a blanket one, or one for the project's own
+rules, is not this run's to judge). `init` still writes the oxlint sets at `warn` into the
+repository's own config, which has no such branch gate. The base is the one `init` would
+use (`--base`, a structure step's, lefthook's pre-push `files`, `origin/HEAD`, else
+`origin/main`); `--base main` also takes a local branch when there is no `origin/main`. When the
+base does not resolve, the branch-comparing sets fail rather than pass unchecked.
+
+Exit `0` when every check passed, `1` when one failed. A check that could not run (no `uv`, no
+`node_modules`) is listed as skipped, and fails the run only when its set was named in `--sets`.
+Options: `--sets`, `--skip`, `--base <branch>`, `--full`, `--cwd <dir>`.
+
+What `check` does not read: the options in a repository's own `eslint.rules.js` (`allow`
+patterns, `uiFiles`, `darkMode`), so a repository that tuned them gets the defaults here. Its
+pre-commit hooks and editor are unaffected either way: they run what `init` installed.
+
+For agents, [`skills/lint-kit-check`](skills/lint-kit-check/SKILL.md) is how to make a branch
+pass, and how to pay down the findings a repository already had, one rule per commit. Copy it
+into the agent's skills folder.
 
 ## ESLint sets
 
@@ -472,7 +534,7 @@ identity. See [docs/support.md](docs/support.md) and
 
 ```sh
 pnpm install && (cd python && uv sync)
-pnpm test                      # RuleTester for every ESLint rule, and init end to end
+pnpm test                      # RuleTester for every ESLint rule, and init and check end to end
 (cd python && uv run pytest)   # every FAP rule, and structure_check.py (uses jscpd from pnpm install)
 ```
 

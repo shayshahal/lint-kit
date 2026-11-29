@@ -98,19 +98,16 @@ async function download(url, target) {
 	fs.writeFileSync(target, Buffer.from(await response.arrayBuffer()));
 }
 
-/** Expand a `.zip` with PowerShell on Windows, a `.tar.gz` with tar everywhere else. */
+/**
+ * Expand a `.zip` with Windows' own bsdtar, a `.tar.gz` with tar everywhere else. Not PowerShell's
+ * Expand-Archive: where Windows PowerShell loads PowerShell 7's Archive module it extracts nothing
+ * and still exits 0. Not the `tar` on PATH either, which under Git Bash is GNU tar and cannot
+ * read a zip.
+ */
 function extractArchive(archive, destination) {
 	const [file, args] =
 		process.platform === 'win32'
-			? [
-					'powershell.exe',
-					[
-						'-NoProfile',
-						'-NonInteractive',
-						'-Command',
-						`Expand-Archive -LiteralPath '${archive}' -DestinationPath '${destination}' -Force`,
-					],
-				]
+			? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', archive, '-C', destination]]
 			: ['tar', ['-xzf', archive, '-C', destination]];
 	const result = spawnSync(file, args, { encoding: 'utf8' });
 	if (result.error || result.status !== 0) throw new Error(`could not extract ${archive}`);

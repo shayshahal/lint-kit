@@ -1,7 +1,7 @@
 {
 	"name": "lint-kit",
 	"version": "0.4.0",
-	"description": "An installer for the deterministic tools a repository uses: ESLint rules for Svelte 5 / SvelteKit, i18n, Tailwind and error handling, FastAPI rules for flake8, type checkers, and pre-push checks that a branch leaves the code no worse than its base.",
+	"description": "An installer and a one-command checker for the deterministic tools a repository uses: ESLint rules for Svelte 5 / SvelteKit, i18n, Tailwind and error handling, FastAPI rules for flake8, type checkers, and pre-push checks that a branch leaves the code no worse than its base.",
 	"license": "MIT",
 	"type": "module",
 	"repository": "github:shayshahal/lint-kit",
@@ -11,6 +11,7 @@
 	"files": [
 		"bin",
 		"tools",
+		"skills",
 		"README.md"
 	],
 	"engines": {
@@ -21,21 +22,24 @@
 		"typecheck": "tsc -p tsconfig.tools.json"
 	},
 	"dependencies": {
-		"jsonc-parser": "3.3.1",
-		"yaml": "^2.9.1"
-	},
-	"devDependencies": {
-		"@oxlint/plugins": "1.81.0",
+		"@oxlint/plugins": "1.95.0",
 		"@typescript-eslint/parser": "^8.71.0",
 		"@vitest/eslint-plugin": "1.6.27",
 		"eslint": "^10.11.0",
 		"eslint-plugin-svelte": "^3.23.0",
+		"fallow": "^3.49.0",
 		"jscpd": "^5.4.0",
-		"lefthook": "2.2.1",
-		"oxlint": "1.81.0",
+		"jsonc-parser": "3.3.1",
+		"oxlint": "1.95.0",
 		"svelte": "^5.57.1",
+		"svelte-check": "^4.7.8",
 		"svelte-eslint-parser": "^1.8.1",
+		"tsrs": "7.1.0-beta.tsrs5",
 		"typescript": "^5.9.3",
+		"yaml": "^2.9.1"
+	},
+	"devDependencies": {
+		"lefthook": "2.2.1",
 		"vitest": "4.1.11"
 	},
 	"packageManager": "pnpm@11.3.0"

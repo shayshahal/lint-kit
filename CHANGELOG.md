@@ -4,6 +4,31 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+- **`lint-kit check`: every set in one command, without `init`.** It runs the sets from lint-kit's
+  own copy of the rules and tools on any repository, writes nothing to it, and ends with a summary
+  of what passed, failed or could not run. The sets come from the dependencies as `init` picks
+  them; `--sets` and `--skip` narrow them, `--full` reports every line instead of the branch's.
+  ESLint, oxlint, fallow, jscpd and svelte-check are now dependencies rather than dev
+  dependencies, so a global install (`npm i -g git+ssh://…/lint-kit.git#<tag>`) or `npx` brings
+  them along. `fastapi_rules.py` reads the app package from
+  `FASTAPI_RULES_APP` when `pyproject.toml` has no `[tool.fastapi-rules]`, and
+  `structure_check.py` takes the jscpd command from `STRUCTURE_CHECK_JSCPD`.
+- **A `type-safety` set, in `check` only**: oxlint's type-aware rules for unhandled promises,
+  thrown non-errors, untyped `.catch()` errors, non-exhaustive switches, `@ts-ignore`, `eval` and
+  self-imports, with tsrs as the type backend (a lint-kit dependency, so the repository installs
+  nothing). The bug-finding rules of @cloudflare/oxlint-config: 92 findings over JewelryX's
+  frontend packages. oxlint is now 1.95.0, the first line that reads types through tsrs.
+- **In `check`, every finding is an error, held to the branch's lines.** The oxlint sets go
+  through the same branch gate as the ESLint sets, so `slop-patterns` fails a run instead of
+  warning; `--full` reports every line.
+- **In `check`, a disable comment that suppresses nothing is a finding**, when it names a rule the
+  run checks. A directive for a plugin the project loads and `check` does not is no longer
+  reported as a missing rule definition (52 such errors on JewelryX).
+- **`skills/lint-kit-check`**: an agent skill for making a branch pass and for paying down a
+  repository's existing findings one rule per commit.
+
 ## 0.4.0
 
 The sets are charged only for what a branch adds, and two rule sets arrive.
