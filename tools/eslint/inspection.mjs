@@ -155,6 +155,35 @@ function linesOf(descriptor) {
 	return [loc.start.line, loc.end?.line ?? loc.start.line];
 }
 
+/**
+ * The branch's changes since its merge-base with `base` (else origin/HEAD, else the upstream), for
+ * a caller outside ESLint that holds another tool's reports to the same lines: null when git
+ * cannot say. Pass it to `onBranch`.
+ */
+export function branchChanges(cwd, base) {
+	return branchLinesOnce(cwd, base);
+}
+
+/**
+ * Whether lines `first`..`last` of `file` (absolute) meet a line the branch added. A new file is
+ * all new; an unchanged tracked file has nothing new; anything it cannot tell (no state, a file
+ * outside the repository, no line) is new, so a check that cannot tell does not pass.
+ */
+export function onBranch(state, file, first, last = first) {
+	if (!state) return true;
+	const rel = relativeTo(state.root, state.root, file);
+	return rel === null ? true : touches(state, rel, first && [first, last]);
+}
+
+function touches(state, file, range) {
+	if (state.untracked.has(file)) return true; // a new file is all new
+	const added = state.added.get(file);
+	if (!added) return false; // tracked and unchanged since the base: nothing here is new
+	if (!range) return true;
+	for (let line = range[0]; line <= range[1]; line++) if (added.has(line)) return true;
+	return false;
+}
+
 /** Whether a report is on a line the branch added. Anything it cannot tell, it reports. */
 export function isEligible(context, descriptor) {
 	const named = modeOf(context);
@@ -163,13 +192,7 @@ export function isEligible(context, descriptor) {
 	if (!state) return true;
 	const file = relative(state.root, context);
 	if (!file) return true;
-	if (state.untracked.has(file)) return true; // a new file is all new
-	const added = state.added.get(file);
-	if (!added) return false; // tracked and unchanged since the base: nothing here is new
-	const range = linesOf(descriptor);
-	if (!range) return true;
-	for (let line = range[0]; line <= range[1]; line++) if (added.has(line)) return true;
-	return false;
+	return touches(state, file, linesOf(descriptor));
 }
 
 /**

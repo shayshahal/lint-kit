@@ -11,6 +11,7 @@
 	"files": [
 		"bin",
 		"tools",
+		"skills",
 		"README.md"
 	],
 	"engines": {
@@ -21,7 +22,7 @@
 		"typecheck": "tsc -p tsconfig.tools.json"
 	},
 	"dependencies": {
-		"@oxlint/plugins": "1.81.0",
+		"@oxlint/plugins": "1.95.0",
 		"@typescript-eslint/parser": "^8.71.0",
 		"@vitest/eslint-plugin": "1.6.27",
 		"eslint": "^10.11.0",
@@ -29,10 +30,11 @@
 		"fallow": "^3.49.0",
 		"jscpd": "^5.4.0",
 		"jsonc-parser": "3.3.1",
-		"oxlint": "1.81.0",
+		"oxlint": "1.95.0",
 		"svelte": "^5.57.1",
 		"svelte-check": "^4.7.8",
 		"svelte-eslint-parser": "^1.8.1",
+		"tsrs": "7.1.0-beta.tsrs5",
 		"typescript": "^5.9.3",
 		"yaml": "^2.9.1"
 	},

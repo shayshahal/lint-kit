@@ -61,8 +61,9 @@ const SVELTE = {
 test('the sets come from the dependencies; --sets names them and --skip leaves some out', () => {
 	const dir = repo('sets', SVELTE);
 	const projects = findProjects(dir);
-	assert.deepEqual(checkSets({}, dir, projects), ['svelte-skills', 'tailwind-patterns', 'error-handling', 'typecheck', 'structure']);
-	assert.deepEqual(checkSets({ skip: ['typecheck', 'structure'] }, dir, projects), ['svelte-skills', 'tailwind-patterns', 'error-handling']);
+	const all = ['svelte-skills', 'tailwind-patterns', 'error-handling', 'type-safety', 'typecheck', 'structure'];
+	assert.deepEqual(checkSets({}, dir, projects), all);
+	assert.deepEqual(checkSets({ skip: ['typecheck', 'structure'] }, dir, projects), all.slice(0, 4));
 	assert.deepEqual(checkSets({ sets: ['prose', 'svelte-skills'], skip: ['svelte-skills'] }, dir, projects), ['prose']);
 });
 
@@ -128,15 +129,86 @@ test('the branch checks fail when the base does not resolve', async () => {
 	assert.match(out, /✖ structure · \.\s+no base to compare with/);
 });
 
-test('slop-patterns, named, runs oxlint with only its plugin and warns without failing', async () => {
+test('slop-patterns, named, runs oxlint with only its plugin, and its findings are errors', async () => {
 	const dir = repo('slop', {
 		'package.json': JSON.stringify({ devDependencies: { typescript: '^5' } }),
 		// `debugger` is an oxlint correctness rule: with only the plugin on, it is not reported
 		'src/wrap.ts': 'export function wrap(a: number) {\n\treturn Math.abs(a);\n}\ndebugger;\n',
 	});
 	const { code, out } = await check(dir, '--sets', 'slop-patterns');
-	assert.equal(code, 0, out);
-	assert.match(out, /✔ slop-patterns · \./);
+	assert.equal(code, 1, out);
+	assert.match(out, /src\/wrap\.ts:1:\d+ {2}error .* slop-patterns\(no-trivial-wrapper\)/);
+	assert.doesNotMatch(out, /debugger/);
+	assert.match(out, /✖ oxlint \(slop-patterns\) · \.\s+1 errors/);
+});
+
+const TYPED = {
+	'package.json': JSON.stringify({ devDependencies: { typescript: '^5' } }),
+	'tsconfig.json': JSON.stringify({
+		compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler' },
+		include: ['src'],
+	}),
+	'src/old.ts': 'async function load() {\n\treturn 1;\n}\nload();\n',
+};
+
+test('type-safety finds what the types show, and a directive that suppresses nothing', async () => {
+	const dir = repo('typed', {
+		...TYPED,
+		'src/more.ts': [
+			'export function fail(): never {',
+			"\tthrow 'not an error';",
+			'}',
+			'// oxlint-disable-next-line typescript/no-floating-promises -- nothing to suppress here',
+			'export const one = 1;',
+			'// eslint-disable-next-line no-console -- a rule this run does not check',
+			'export const two = 2;',
+			'debugger;',
+			'',
+		].join('\n'),
+	});
+	const { code, out } = await check(dir, '--full', '--sets', 'type-safety');
+	assert.equal(code, 1, out);
+	assert.match(out, /src\/old\.ts:4:1 {2}error .* typescript\(no-floating-promises\)/);
+	assert.match(out, /src\/more\.ts:2:\d+ {2}error .* typescript\(only-throw-error\)/);
+	assert.match(out, /src\/more\.ts:4:1 {2}error {2}Unused oxlint-disable directive/);
+	assert.doesNotMatch(out, /src\/more\.ts:6:/);
+	assert.doesNotMatch(out, /debugger/);
+});
+
+test('oxlint sets report only what the branch added, unless --full', async () => {
+	const dir = repo('typed-branch', TYPED);
+	git(dir, 'checkout', '-q', '-b', 'feature');
+	commit(dir, { 'src/new.ts': 'async function save() {\n\treturn 2;\n}\nsave();\n' }, 'feature');
+	const branch = await check(dir, '--base', 'main', '--sets', 'type-safety');
+	assert.equal(branch.code, 1);
+	assert.match(branch.out, /src\/new\.ts:4:1/);
+	assert.doesNotMatch(branch.out, /src\/old\.ts/);
+	const full = await check(dir, '--full', '--sets', 'type-safety');
+	assert.match(full.out, /src\/old\.ts:4:1/);
+});
+
+test('type-safety needs a tsconfig.json', async () => {
+	const dir = repo('untyped', { 'package.json': TYPED['package.json'], 'src/a.ts': 'export const a = 1;\n' });
+	const { code, out } = await check(dir, '--sets', 'type-safety');
+	assert.equal(code, 1);
+	assert.match(out, /– oxlint \(type-safety\) · \.\s+no tsconfig\.json/);
+});
+
+test('an unused ESLint directive is reported when it names a rule that ran', async () => {
+	const dir = repo('directives', {
+		'package.json': JSON.stringify({ devDependencies: { typescript: '^5' } }),
+		'src/lib/a.ts': [
+			'// eslint-disable-next-line error-handling/no-swallowed-catch',
+			'export const one = 1;',
+			'// eslint-disable-next-line no-console, vitest/expect-expect',
+			'export const two = 2;',
+			'',
+		].join('\n'),
+	});
+	const { code, out } = await check(dir, '--full', '--sets', 'error-handling');
+	assert.equal(code, 1, out);
+	assert.match(out, /1:1 +error +Unused eslint-disable directive \(no problems were reported from 'error-handling\/no-swallowed-catch'\)/);
+	assert.doesNotMatch(out, /no-console|expect-expect/);
 });
 
 test('fastapi: FAP finds the app package without [tool.fastapi-rules]', { skip: !UV && 'uv is not installed' }, async () => {

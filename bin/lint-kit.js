@@ -45,6 +45,12 @@ export const SETS = {
 	prose: { kind: 'eslint', about: 'inflated vocabulary in comments, and // comments that should be JSDoc (ask for it)' },
 	vitest: { kind: 'eslint', about: 'focused tests and unawaited async assertions in the project tests (Vitest, ask for it)' },
 	'slop-patterns': { kind: 'oxlint', about: 'a function that only forwards its arguments, and assertions that discard a type (oxlint)' },
+	// Only `lint-kit check` runs it: its rules need type information (tsrs), which a repository's
+	// own oxlint run does not have unless it installs and enables a backend itself.
+	'type-safety': {
+		kind: 'check',
+		about: 'unhandled promises, thrown non-errors, non-exhaustive switches, @ts-ignore (oxlint, type-aware; lint-kit check only)',
+	},
 	fastapi: { kind: 'python', about: 'FastAPI rules ruff lacks, as a flake8 plugin (FAP001-017)' },
 	typecheck: { kind: 'typecheck', about: 'svelte-check --tsgo and pyright before each push (lefthook)' },
 	structure: {
@@ -307,10 +313,11 @@ function detect(repo, projects) {
 
 async function choose(args, defaults) {
 	if (args.sets) return args.sets;
-	if (args.yes) return Object.keys(SETS).filter((s) => defaults[s]);
+	if (args.yes) return Object.keys(SETS).filter((s) => defaults[s] && SETS[s].kind !== 'check');
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	const chosen = [];
-	for (const [name, { about }] of Object.entries(SETS)) {
+	for (const [name, { about, kind }] of Object.entries(SETS)) {
+		if (kind === 'check') continue; // nothing to install: `lint-kit check` runs it
 		const hint = defaults[name] ? 'Y/n' : 'y/N';
 		const answer = (await rl.question(`? ${name} — ${about} (${hint}) `)).trim().toLowerCase();
 		if (answer ? answer.startsWith('y') : defaults[name]) chosen.push(name);
@@ -1794,7 +1801,10 @@ export async function main(argv = process.argv.slice(2)) {
 	const cwd = path.resolve(args.cwd ?? '.');
 	const repo = gitRoot(cwd) ?? cwd;
 	const projects = findProjects(repo);
-	const sets = await choose(args, detect(repo, projects));
+	const chosen = await choose(args, detect(repo, projects));
+	for (const s of chosen.filter((c) => SETS[c].kind === 'check'))
+		say(`→ ${s} has nothing to install: run it with lint-kit check --sets ${s}`);
+	const sets = chosen.filter((s) => SETS[s].kind !== 'check');
 	if (!sets.length) return say('nothing chosen'), 0;
 	say(`sets: ${sets.join(', ')}`);
 	say(`projects: ${[...projects.js, ...projects.py].map(where).join(', ') || 'none'}`);

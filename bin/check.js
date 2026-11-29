@@ -3,16 +3,19 @@
  * own copy of the rules and tools. It needs no `init` and writes nothing to the repository but
  * the `.svelte-kit/` that `svelte-kit sync` generates before svelte-check.
  *
- *   npx github:shayshahal/lint-kit check [--sets a,b] [--skip a,b] [--base <branch>] [--full] [--cwd <dir>]
+ *   lint-kit check [--sets a,b] [--skip a,b] [--base <branch>] [--full] [--cwd <dir>]
  *
  * The sets are the ones `init` installs, chosen the same way: from each project's dependencies,
- * plus the opt-in sets the repository already installed. `--sets` names them instead, `--skip`
- * leaves some out. Each runs in each project it fits:
+ * plus the opt-in sets the repository already installed; and type-safety, which only `check`
+ * runs. `--sets` names them instead, `--skip` leaves some out. Each runs in each project it fits:
  *
  *   ESLint sets      ESLint with only lint-kit's rules, on the files git knows (tracked or not
  *                    ignored), with the options `init` writes. A project's own ESLint config is
  *                    not read: this checks lint-kit's rules, not the project's.
  *   slop-patterns    oxlint with only the slop-patterns plugin.
+ *   type-safety      oxlint's type-aware rules for unhandled promises, thrown non-errors,
+ *                    non-exhaustive switches and @ts-ignore, through tsrs; needs a tsconfig.json.
+ *                    In a project that depends on TypeScript.
  *   fastapi          flake8 with the FAP plugin, ruff's FAST and ASYNC rules, and check-deps when
  *                    the project classifies its dependencies ([tool.fastapi-rules]). Needs uv.
  *   typecheck        svelte-check (the project's, else lint-kit's), which needs the project's
@@ -22,9 +25,11 @@
  *   secret-scanning  gitleaks-check.mjs against the base (needs the pinned Gitleaks on PATH).
  *   policy-guard     policy-guard.mjs, when the repository has a lint-kit.policy.json.
  *
- * Like the hooks `init` wires, the ESLint rules report only what the branch changed since its base
- * (`inspection: 'branch'`); `--full` reports every line. Exit 0 when every check passed, 1 when
- * one failed, or a check named in --sets could not run.
+ * Every lint finding is an error, and like the hooks `init` wires, only what the branch changed
+ * since its base is reported (`inspection: 'branch'`, which the oxlint sets are held to as well);
+ * `--full` reports every line. A disable directive that names a rule this run checks and
+ * suppresses nothing is a finding too. Exit 0 when every check passed, 1 when one failed, or a
+ * check named in --sets could not run.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -76,6 +81,10 @@ function dependency(name) {
 
 const say = (msg) => console.log(msg);
 
+/** The branch gate the ESLint sets share, which also holds oxlint's and ESLint's other reports to
+ * the branch's lines. */
+const inspectionUrl = pathToFileURL(path.join(SELF, 'tools', 'eslint', 'inspection.mjs')).href;
+
 /** The options `init` writes into eslint.rules.js for each set, so both run the same rules. */
 const ESLINT_OPTIONS = {
 	'svelte-skills': {},
@@ -108,6 +117,7 @@ export function checkSets(args, repo, projects) {
 			Object.keys(ESLINT_FOR).map((s) => [s, had.eslint(s) || (!OPT_IN.has(s) && projects.js.some((p) => ESLINT_FOR[s](p.deps)))]),
 		),
 		...Object.fromEntries(Object.keys(OXLINT_FOR).map((s) => [s, had.oxlint(s) || projects.js.some((p) => OXLINT_FOR[s](p.deps))])),
+		'type-safety': anyDep('typescript'),
 		fastapi,
 		typecheck: had.typecheck || anyDep('svelte') || fastapi,
 		structure: had.structure || anyDep('svelte') || anyDep('typescript') || fastapi,
@@ -209,10 +219,48 @@ async function parserSetup() {
 			ignores: ['**/*.svelte.ts', '**/*.svelte.js'],
 			languageOptions: { parser: tsParser },
 		},
-		// Only lint-kit's rules run, so the project's directives for its other rules look unused.
-		{ linterOptions: { reportUnusedDisableDirectives: 'off' } },
+		// A directive that suppresses nothing is an error; `ownMessages` keeps those that name a
+		// rule this run checks, since the project's directives for its other rules all look unused.
+		{ linterOptions: { reportUnusedDisableDirectives: 'error' } },
 	];
 }
+
+const UNUSED_DIRECTIVE = /^Unused eslint-disable directive \(no problems were reported from '([^']+)'\)/;
+
+/**
+ * A result with only this run's messages: an unused directive when it names a rule that ran (a
+ * blanket one, or one for the project's other rules, is not this run's to judge), on a line the
+ * branch added when `state` is given; and no "Definition for rule not found" for a plugin the
+ * project loads and this run does not. The counts follow.
+ */
+function ownMessages(result, ran, state, onBranch) {
+	const messages = result.messages.filter((m) => {
+		// A directive naming a plugin the project loads and this run does not: not a finding here.
+		if (m.ruleId !== null && m.message.startsWith(`Definition for rule '${m.ruleId}' was not found`)) return ran.has(m.ruleId);
+		if (m.ruleId !== null || !/^Unused eslint-(?:disable|enable) directive/.test(m.message)) return true;
+		const rule = UNUSED_DIRECTIVE.exec(m.message)?.[1];
+		return rule !== undefined && ran.has(rule) && onBranch(state, result.filePath, m.line, m.endLine ?? m.line);
+	});
+	const count = (severity, fixable) => messages.filter((m) => m.severity === severity && (!fixable || m.fix)).length;
+	return {
+		...result,
+		messages,
+		errorCount: count(2),
+		warningCount: count(1),
+		fixableErrorCount: count(2, true),
+		fixableWarningCount: count(1, true),
+		fatalErrorCount: messages.filter((m) => m.fatal).length,
+	};
+}
+
+/** The plugin rules a config list turns on: what an unused directive may name. */
+const rulesOn = (configs) =>
+	new Set(
+		configs
+			.flatMap((c) => Object.entries(c.rules ?? {}))
+			.filter(([id, v]) => id.includes('/') && ![0, 'off'].includes(Array.isArray(v) ? v[0] : v))
+			.map(([id]) => id),
+	);
 
 async function runEslint(projects, sets, inspection) {
 	const lints = projects.js
@@ -220,6 +268,7 @@ async function runEslint(projects, sets, inspection) {
 		.filter(({ wanted }) => wanted.length);
 	if (!lints.length) return [];
 	const { ESLint } = await import('eslint');
+	const { branchChanges, onBranch } = await import(inspectionUrl);
 	const setup = await parserSetup();
 	const results = [];
 	for (const { p, wanted } of lints) {
@@ -240,7 +289,11 @@ async function runEslint(projects, sets, inspection) {
 			warnIgnored: false,
 			errorOnUnmatchedPattern: false,
 		});
-		const linted = await eslint.lintFiles(files ?? ['.']);
+		const ran = rulesOn(configs);
+		const base = typeof inspection === 'object' ? inspection.base : undefined;
+		const state = inspection === 'full' ? null : branchChanges(p.dir, base);
+		const gate = inspection === 'full' ? () => true : onBranch;
+		const linted = (await eslint.lintFiles(files ?? ['.'])).map((r) => ownMessages(r, ran, state, gate));
 		const out = (await eslint.loadFormatter('stylish')).format(linted);
 		say(out.trim() || `no problems in ${linted.length} files`);
 		const errors = linted.reduce((n, r) => n + r.errorCount, 0);
@@ -264,7 +317,46 @@ async function runQuarantine(repo) {
 
 // ── oxlint ──────────────────────────────────────────────────────────────────────
 
-const SLOP_RULES = ['no-trivial-wrapper', 'no-chained-type-assertions'];
+/**
+ * The rules of the oxlint sets `check` runs. Every one is an error: a rule is on because what it
+ * finds is wrong, and only what the branch added is charged to it.
+ */
+const SLOP_RULES = {
+	'slop-patterns/no-trivial-wrapper': 'error',
+	'slop-patterns/no-chained-type-assertions': 'error',
+};
+/**
+ * type-safety: the bugs a type checker can see and the compiler does not report. From
+ * @cloudflare/oxlint-config, kept to the rules that find defects rather than style: over JewelryX's
+ * frontend packages these report 92 findings (44 untyped catch callbacks, 40 unhandled promises),
+ * where the preset's assertion, `any` and import-style rules report about 4,500.
+ */
+const TYPE_SAFETY_RULES = {
+	// promises: left unhandled, or passed where a void callback goes. Not no-promise-executor-return
+	// (256 findings at JewelryX's root): nearly all are `new Promise((r) => setTimeout(r, ms))`,
+	// whose returned timer id is harmless.
+	'typescript/no-floating-promises': 'error',
+	'typescript/no-misused-promises': 'error',
+	// errors: only Error objects are thrown, and a .catch() callback's error is unknown
+	'typescript/only-throw-error': 'error',
+	'typescript/use-unknown-in-catch-callback-variable': 'error',
+	// a switch over a union handles every member
+	'typescript/switch-exhaustiveness-check': [
+		'error',
+		{ allowDefaultCaseForExhaustiveSwitch: true, considerDefaultExhaustiveForUnions: true },
+	],
+	// no @ts-ignore or @ts-nocheck, and an @ts-expect-error says why
+	'typescript/ban-ts-comment': 'error',
+	'no-eval': 'error',
+	'import/no-self-import': 'error',
+};
+/** Tests throw what they like: an assertion library's failures need not be Error objects. */
+const TEST_FILES = ['**/*.{test,spec,integration,e2e}.{ts,tsx,mts,cts,js,mjs}', '**/__tests__/**'];
+
+const OXLINT_SETS = {
+	'slop-patterns': { rules: SLOP_RULES, fits: (p) => OXLINT_FOR['slop-patterns'](p.deps) },
+	'type-safety': { rules: TYPE_SAFETY_RULES, fits: (p) => 'typescript' in p.deps },
+};
 
 /**
  * The slop-patterns plugin, copied out of lint-kit into `tmp`. Node strips the types of a .ts file
@@ -284,34 +376,128 @@ function pluginCopy(tmp) {
 	return path.join(dir, 'index.ts');
 }
 
-function runOxlint(projects, sets, tmp, explicit) {
-	if (!sets.includes('slop-patterns')) return [];
-	// Asked for by name, it runs in every JS project; chosen by default, where oxlint is a dependency.
-	// A workspace root whose sources all belong to its members is left to them.
+/**
+ * An executable that runs lint-kit's tsrs-lint, for OXLINT_TSGOLINT_PATH: oxlint looks for its
+ * type-aware backend in the linted project's node_modules, and the project need not have one.
+ */
+function tsrsLauncher(tmp) {
+	const script = path.join(dependency('tsrs'), 'bin', 'tsrs-lint');
+	if (process.platform === 'win32') {
+		const file = path.join(tmp, 'tsrs-lint.cmd');
+		fs.writeFileSync(file, `@"${process.execPath}" "${script}" %*\r\n`);
+		return file;
+	}
+	const file = path.join(tmp, 'tsrs-lint');
+	fs.writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+	return file;
+}
+
+/** The rules a disable directive names, from its comment text; none for a blanket directive. */
+export function directiveRules(comment) {
+	const body = comment
+		.replace(/^\s*(?:\/\/|\/\*)\s*/, '')
+		.replace(/\*\/\s*$/, '')
+		.replace(/^(?:eslint|oxlint)-(?:disable|enable)(?:-next-line|-line)?/, '')
+		.split(/\s--(?:\s|$)/)[0];
+	return body
+		.split(',')
+		.map((r) => r.trim())
+		.filter(Boolean);
+}
+
+/** A rule as this run names it: oxlint also takes typescript-eslint's prefix for its own. */
+const ruleName = (rule) => rule.replace(/^@typescript-eslint\//, 'typescript/').replace(/^eslint\//, '');
+
+/**
+ * Whether an oxlint diagnostic is this run's to report. An unused disable directive is only when
+ * it names a rule this run checks: one for the project's other rules is not this run's to judge,
+ * and a blanket one may be suppressing them. With `state`, only lines the branch added count.
+ */
+function ownDiagnostic(d, dir, ran, state, onBranch) {
+	const span = d.labels?.[0]?.span;
+	const file = path.resolve(dir, d.filename);
+	if (!d.code && /^Unused (?:oxlint|eslint)-disable directive/.test(d.message)) {
+		if (!span) return false;
+		const comment = fs.readFileSync(file).subarray(span.offset, span.offset + span.length).toString('utf8');
+		if (!directiveRules(comment).some((r) => ran.has(ruleName(r)))) return false;
+	}
+	return span ? onBranch(state, file, span.line) : true;
+}
+
+/** `file:line:col  severity  message  rule`, one line per finding. */
+function diagnosticLine(d) {
+	const span = d.labels?.[0]?.span;
+	const at = span ? `${d.filename}:${span.line}:${span.column}` : d.filename;
+	return `${at}  ${d.severity}  ${d.message}  ${d.code ?? 'unused-directive'}`;
+}
+
+async function runOxlint(projects, sets, tmp, args, inspection) {
+	const wanted = Object.keys(OXLINT_SETS).filter((s) => sets.includes(s));
+	if (!wanted.length) return [];
+	// A set named in --sets runs in every JS project; chosen by default, where it fits. A workspace
+	// root whose sources all belong to its members is left to them.
 	const lints = projects.js
-		.filter((p) => explicit || OXLINT_FOR['slop-patterns'](p.deps))
-		.filter((p) => gitFiles(p.dir, nested(p, projects.js))?.length !== 0);
+		.map((p) => ({ p, own: wanted.filter((s) => args.sets?.includes(s) || OXLINT_SETS[s].fits(p)) }))
+		.filter(({ p, own }) => own.length && gitFiles(p.dir, nested(p, projects.js))?.length !== 0);
 	if (!lints.length) return [];
 	const oxlint = path.join(dependency('oxlint'), 'bin', 'oxlint');
+	const { branchChanges, onBranch } = await import(inspectionUrl);
 	// An absolute specifier: oxlint resolves a relative one from the config's folder.
-	const specifier = posix(pluginCopy(tmp));
-	const config = path.join(tmp, 'oxlintrc.json');
-	fs.writeFileSync(
-		config,
-		JSON.stringify({
-			plugins: [],
-			categories: { correctness: 'off' },
-			jsPlugins: [{ name: 'slop-patterns', specifier }],
-			// warn, as init writes them: reported, never failing
-			rules: Object.fromEntries(SLOP_RULES.map((r) => [`slop-patterns/${r}`, 'warn'])),
-		}),
-	);
-	return lints.map((p) => {
-		header(`oxlint · ${where(p)} (slop-patterns)`);
+	const specifier = wanted.includes('slop-patterns') ? posix(pluginCopy(tmp)) : null;
+	const launcher = wanted.includes('type-safety') ? tsrsLauncher(tmp) : null;
+	const results = [];
+	for (const [i, { p, own }] of lints.entries()) {
+		const typed = own.includes('type-safety');
+		const label = `oxlint (${own.join(', ')})`;
+		header(`oxlint · ${where(p)} (${own.join(', ')})`);
+		if (typed && !fs.existsSync(path.join(p.dir, 'tsconfig.json'))) {
+			say(`skipped: type-safety reads its types through ${where(p)}'s tsconfig.json, and it has none`);
+			results.push({ ...result(label, p, 'skip', 'no tsconfig.json'), sets: own });
+			continue;
+		}
+		const rules = Object.assign({}, ...own.map((s) => OXLINT_SETS[s].rules));
+		const config = path.join(tmp, `oxlintrc-${i}.json`);
+		fs.writeFileSync(
+			config,
+			JSON.stringify({
+				// Only these rules: with no category on, no oxlint default joins in and no upgrade adds one.
+				plugins: ['typescript', 'import'],
+				categories: { correctness: 'off' },
+				...(own.includes('slop-patterns') ? { jsPlugins: [{ name: 'slop-patterns', specifier }] } : {}),
+				rules,
+				...(typed ? { overrides: [{ files: TEST_FILES, rules: { 'typescript/only-throw-error': 'off' } }] } : {}),
+			}),
+		);
 		const ignores = [...BUILD_DIRS, ...nested(p, projects.js).map((s) => `${s}/`)].flatMap((g) => ['--ignore-pattern', `${g}**`]);
-		const code = exec(process.execPath, [oxlint, '-c', config, ...ignores, '.'], { cwd: p.dir });
-		return fromCode('slop-patterns', p, code);
-	});
+		const argv = ['-c', config, '--format', 'json', '--report-unused-disable-directives-severity=error', ...(typed ? ['--type-aware'] : []), ...ignores, '.'];
+		say(`$ oxlint ${argv.join(' ')}`);
+		const done = spawnSync(process.execPath, [oxlint, ...argv], {
+			cwd: p.dir,
+			env: { ...process.env, ...(launcher ? { OXLINT_TSGOLINT_PATH: launcher } : {}) },
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'inherit'],
+			maxBuffer: 1 << 28,
+		});
+		let report;
+		try {
+			report = JSON.parse(done.stdout);
+		} catch {
+			say(done.stdout?.trim() || `oxlint exited ${done.status} with no report`);
+			results.push({ ...result(label, p, 'fail', 'oxlint did not run'), sets: own });
+			continue;
+		}
+		const ran = new Set(Object.keys(rules));
+		const state = inspection === 'full' ? null : branchChanges(p.dir, typeof inspection === 'object' ? inspection.base : undefined);
+		const keep = (d) => inspection === 'full' ? ownDiagnostic(d, p.dir, ran, null, () => true) : ownDiagnostic(d, p.dir, ran, state, onBranch);
+		const kept = report.diagnostics.filter(keep);
+		for (const d of kept) say(diagnosticLine(d));
+		const errors = kept.filter((d) => d.severity === 'error').length;
+		const files = report.number_of_files;
+		say(kept.length ? `\n${kept.length} problems (${errors} errors) in ${files} files` : `no problems in ${files} files`);
+		const note = kept.length ? `${errors} errors, ${kept.length - errors} warnings` : '';
+		results.push({ ...result(label, p, errors ? 'fail' : 'pass', note), sets: own });
+	}
+	return results;
 }
 
 // ── fastapi ─────────────────────────────────────────────────────────────────────
@@ -501,7 +687,7 @@ export async function check(args) {
 	try {
 		results.push(...(await runEslint(projects, sets, inspection)));
 		if (sets.includes('vitest') && projects.js.some((p) => ESLINT_FOR.vitest(p.deps))) results.push(...(await runQuarantine(repo)));
-		results.push(...runOxlint(projects, sets, tmp, Boolean(args.sets?.includes('slop-patterns'))));
+		results.push(...(await runOxlint(projects, sets, tmp, args, inspection)));
 		if (sets.includes('fastapi')) results.push(...runFastapi(projects, tmp, uv));
 		if (sets.includes('typecheck')) results.push(...runTypecheck(projects, uv));
 		if (base === null) results.push(...branchSets.map((s) => result(s, null, 'fail', 'no base to compare with')));
@@ -518,7 +704,8 @@ export async function check(args) {
 	const covered = new Set(results.flatMap((r) => r.sets ?? [r.set]));
 	for (const s of sets) if (!covered.has(s)) results.push(result(s, null, 'skip', 'no project fits it'));
 	// A set named in --sets that could not run is a failure: asked for, and not checked.
-	const failed = results.filter((r) => r.status === 'fail' || (r.status === 'skip' && args.sets?.includes(r.set)));
+	const named = (r) => (r.sets ?? [r.set]).some((s) => args.sets?.includes(s));
+	const failed = results.filter((r) => r.status === 'fail' || (r.status === 'skip' && named(r)));
 	const line = (r) => `${r.label} · ${r.where}`;
 	const width = Math.max(...results.map((r) => line(r).length), 0);
 	header('summary');
