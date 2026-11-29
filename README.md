@@ -36,7 +36,7 @@ docstring.
 ## Run it
 
 ```sh
-npx github:shayshahal/lint-kit init          # or pin a release: github:shayshahal/lint-kit#v0.4.0
+npx github:shayshahal/lint-kit init          # or pin a release: github:shayshahal/lint-kit#v0.5.0
 ```
 
 With this repository private, use a URL your git can clone it with, e.g.
@@ -122,7 +122,7 @@ compare with, `--cwd <dir>` runs it on another repository.
 Install the command once, pinned to a release, and run it in any repository:
 
 ```sh
-npm i -g git+ssh://git@github.com/shayshahal/lint-kit.git#v0.4.0
+npm i -g git+ssh://git@github.com/shayshahal/lint-kit.git#v0.5.0
 
 lint-kit check                    # every set that fits, against the branch's base
 lint-kit check --sets fastapi     # only these sets
