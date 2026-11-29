@@ -11,7 +11,8 @@ notes, and `test/version.test.js` fails until the two agree.
   of what passed, failed or could not run. The sets come from the dependencies as `init` picks
   them; `--sets` and `--skip` narrow them, `--full` reports every line instead of the branch's.
   ESLint, oxlint, fallow, jscpd and svelte-check are now dependencies rather than dev
-  dependencies, so `npx` installs them for `check`. `fastapi_rules.py` reads the app package from
+  dependencies, so a global install (`npm i -g git+ssh://…/lint-kit.git#<tag>`) or `npx` brings
+  them along. `fastapi_rules.py` reads the app package from
   `FASTAPI_RULES_APP` when `pyproject.toml` has no `[tool.fastapi-rules]`, and
   `structure_check.py` takes the jscpd command from `STRUCTURE_CHECK_JSCPD`.
 

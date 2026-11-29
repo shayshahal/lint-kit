@@ -10,8 +10,8 @@ Almost nothing it leaves behind is named after it — the exception is the opt-i
 `lint-kit.policy.json` the `policy-guard` set writes — and nothing depends on this repository
 afterwards: the repository owns the copies, and only whoever runs `init` needs access here.
 
-`check` runs the same checks in one command without installing anything: see
-[Check without installing](#check-without-installing).
+`lint-kit check` runs the same checks in one command, with nothing installed into the
+repository: see [Check a repository](#check-a-repository).
 
 | Set | Tool | What it checks |
 | --- | --- | --- |
@@ -116,13 +116,21 @@ Options: `--sets svelte-skills,fastapi` and `--yes` skip the questions, `--no-in
 files only, `--base <branch>` names the branch structure, secret-scanning and the policy guard
 compare with, `--cwd <dir>` runs it on another repository.
 
-## Check without installing
+## Check a repository
+
+Install the command once, pinned to a release, and run it in any repository:
 
 ```sh
-npx github:shayshahal/lint-kit check                   # every set that fits, against the branch's base
-npx github:shayshahal/lint-kit check --sets fastapi    # only these sets
-npx github:shayshahal/lint-kit check --skip typecheck  # all but these
+npm i -g git+ssh://git@github.com/shayshahal/lint-kit.git#v0.4.0
+
+lint-kit check                    # every set that fits, against the branch's base
+lint-kit check --sets fastapi     # only these sets
+lint-kit check --skip typecheck   # all but these
 ```
+
+The install keeps its version until you install another, so the checks do not change under you;
+re-run it with a newer tag to update. Without installing, `npx github:shayshahal/lint-kit check`
+runs the same command, at the cost of checking the package on every run.
 
 `check` runs the sets from lint-kit's own copy of the rules and tools, on any repository, with no
 `init` first. It writes nothing to the repository: no `tools/`, no config, no `node_modules`, no
