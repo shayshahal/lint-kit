@@ -10,6 +10,9 @@ Almost nothing it leaves behind is named after it — the exception is the opt-i
 `lint-kit.policy.json` the `policy-guard` set writes — and nothing depends on this repository
 afterwards: the repository owns the copies, and only whoever runs `init` needs access here.
 
+`check` runs the same checks in one command without installing anything: see
+[Check without installing](#check-without-installing).
+
 | Set | Tool | What it checks |
 | --- | --- | --- |
 | `svelte-skills` | ESLint | 22 rules: runes instead of Svelte 4 syntax, remote functions, throw-less `error()` / `redirect()`, `$state` written in `$effect` / `$derived`, `{@const}`, index and volatile `{#each}` keys… |
@@ -112,6 +115,46 @@ to add, never reported as wired.
 Options: `--sets svelte-skills,fastapi` and `--yes` skip the questions, `--no-install` writes
 files only, `--base <branch>` names the branch structure, secret-scanning and the policy guard
 compare with, `--cwd <dir>` runs it on another repository.
+
+## Check without installing
+
+```sh
+npx github:shayshahal/lint-kit check                   # every set that fits, against the branch's base
+npx github:shayshahal/lint-kit check --sets fastapi    # only these sets
+npx github:shayshahal/lint-kit check --skip typecheck  # all but these
+```
+
+`check` runs the sets from lint-kit's own copy of the rules and tools, on any repository, with no
+`init` first. It writes nothing to the repository: no `tools/`, no config, no `node_modules`, no
+`.venv` or `uv.lock`; the one exception is the `.svelte-kit/` that `svelte-kit sync` generates
+before svelte-check, as it does in any SvelteKit build. It finds the projects as `init` does and picks the sets the same way, from
+their dependencies, plus the opt-in sets the repository already installed; an ESLint set needs
+no ESLint config or Svelte dependency, only the dependency it is for. Each set runs in each
+project it fits, and a summary lists what passed, failed or could not run:
+
+| Set | What `check` runs |
+| --- | --- |
+| ESLint sets | ESLint with only lint-kit's rules and the options `init` writes, on the files git knows (tracked, or untracked and not ignored). The project's own ESLint config is not read, so its other rules do not report and its plugins need not be installed. |
+| `slop-patterns` | oxlint with only the slop-patterns plugin, at `warn` as `init` writes it: reported, never failing. Named in `--sets`, it runs in every JS project, not only those that depend on oxlint. |
+| `fastapi` | flake8 with the FAP plugin, ruff's `FAST` and `ASYNC` rules, and `check-deps` when `pyproject.toml` has `[tool.fastapi-rules]`. Without that table, FAP checks the package that creates `FastAPI()`. |
+| `typecheck` | `svelte-kit sync` and svelte-check (the project's own, with `--tsgo` when it has TypeScript 7; else lint-kit's), which need the project's `node_modules`; pyright in a throwaway uv environment with the project's dependencies (from `uv.lock` when there is one). |
+| `structure` | `fallow audit` (with the config `init` would write, when the project has none) and `structure_check.py`, against the base. |
+| `secret-scanning` | `gitleaks-check.mjs` against the base, with the repository's `tools/security/gitleaks.toml` when it has one. Needs the pinned Gitleaks 8.30.1 on PATH. |
+| `policy-guard` | `policy-guard.mjs` in working-tree mode, when the repository has a `lint-kit.policy.json`. |
+
+The Python sets need `uv`. As in the hooks `init` wires, the ESLint rules report only the lines
+the branch added since its base; `--full` reports every line. The base is the one `init` would
+use (`--base`, a structure step's, lefthook's pre-push `files`, `origin/HEAD`, else
+`origin/main`); `--base main` also takes a local branch when there is no `origin/main`. When the
+base does not resolve, the branch-comparing sets fail rather than pass unchecked.
+
+Exit `0` when every check passed, `1` when one failed. A check that could not run (no `uv`, no
+`node_modules`) is listed as skipped, and fails the run only when its set was named in `--sets`.
+Options: `--sets`, `--skip`, `--base <branch>`, `--full`, `--cwd <dir>`.
+
+What `check` does not read: the options in a repository's own `eslint.rules.js` (`allow`
+patterns, `uiFiles`, `darkMode`), so a repository that tuned them gets the defaults here. Its
+pre-commit hooks and editor are unaffected either way: they run what `init` installed.
 
 ## ESLint sets
 
@@ -472,7 +515,7 @@ identity. See [docs/support.md](docs/support.md) and
 
 ```sh
 pnpm install && (cd python && uv sync)
-pnpm test                      # RuleTester for every ESLint rule, and init end to end
+pnpm test                      # RuleTester for every ESLint rule, and init and check end to end
 (cd python && uv run pytest)   # every FAP rule, and structure_check.py (uses jscpd from pnpm install)
 ```
 

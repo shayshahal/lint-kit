@@ -368,7 +368,11 @@ def complexity_regressions(
 
 
 def find_jscpd() -> list[str]:
-    """jscpd from the nearest node_modules/.bin up to the repository root, else from PATH."""
+    """jscpd from the STRUCTURE_CHECK_JSCPD environment variable (a JSON list: the command that
+    runs it, for a runner that brings its own copy), else from the nearest node_modules/.bin up to
+    the repository root, else from PATH."""
+    if named := os.environ.get("STRUCTURE_CHECK_JSCPD"):
+        return json.loads(named)
     root = pathlib.Path(git("rev-parse", "--show-toplevel").strip()).resolve()
     here = pathlib.Path.cwd().resolve()
     for folder in [here, *here.parents]:

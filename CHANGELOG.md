@@ -4,6 +4,17 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+- **`lint-kit check`: every set in one command, without `init`.** It runs the sets from lint-kit's
+  own copy of the rules and tools on any repository, writes nothing to it, and ends with a summary
+  of what passed, failed or could not run. The sets come from the dependencies as `init` picks
+  them; `--sets` and `--skip` narrow them, `--full` reports every line instead of the branch's.
+  ESLint, oxlint, fallow, jscpd and svelte-check are now dependencies rather than dev
+  dependencies, so `npx` installs them for `check`. `fastapi_rules.py` reads the app package from
+  `FASTAPI_RULES_APP` when `pyproject.toml` has no `[tool.fastapi-rules]`, and
+  `structure_check.py` takes the jscpd command from `STRUCTURE_CHECK_JSCPD`.
+
 ## 0.4.0
 
 The sets are charged only for what a branch adds, and two rule sets arrive.

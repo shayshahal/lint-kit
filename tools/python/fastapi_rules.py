@@ -18,7 +18,8 @@ Run: `flake8 <app>`, with this file a local plugin in .flake8:
 Settings, in pyproject.toml:
 
     [tool.fastapi-rules]
-    app = "app"          # the application package, relative to pyproject.toml
+    app = "app"          # the application package, relative to pyproject.toml; without
+                         # the table, FASTAPI_RULES_APP, else "app"
 
     [tool.fastapi-rules.dependencies]   # FAP001's classification of your dependencies
     mylib = ["mylib.render", "mylib.Client."]   # calls into it that block the event loop
@@ -58,6 +59,7 @@ process.
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import re
 import sys
@@ -150,7 +152,9 @@ def load_settings(pyproject: pathlib.Path) -> Settings:
         (_normalise(k), tuple(v) if isinstance(v, list) else str(v))
         for k, v in table.get("dependencies", {}).items()
     )
-    return Settings(app=table.get("app", "app"), dependencies=deps)
+    # FASTAPI_RULES_APP stands in for the table's app when a project has not written one, so a
+    # runner that found the package itself can check a project that was never configured.
+    return Settings(app=table.get("app", os.environ.get("FASTAPI_RULES_APP", "app")), dependencies=deps)
 
 
 def unclassified(pyproject: pathlib.Path) -> tuple[list[str], list[str]]:
