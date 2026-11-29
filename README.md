@@ -21,8 +21,11 @@ repository: see [Check a repository](#check-a-repository).
 | `error-handling` | ESLint | catch blocks (and promise `.catch()`) that drop the error, only log it, return a fixed default, or turn it into a string |
 | `prose` | ESLint | inflated vocabulary in comments, and `//` comments above an export or a member that should be JSDoc (opt-in) |
 | `vitest` | ESLint | `test.only` / `it.only` / `describe.only` left in the project's tests, which silently skip everything else, async assertions that are not awaited or returned, and unconditional skips (`test.skip`, `x*`, `pending()`) unless a live `test-quarantine.json` entry excuses the exact call (opt-in) |
-| `slop-patterns` | oxlint | a named function whose whole body forwards its arguments to another function, and two assertions in a row that discard a type |
+| `slop-patterns` | oxlint | a named function whose whole body forwards its arguments to another function |
 | `type-safety` | oxlint, tsrs | unhandled promises, thrown non-errors, untyped `.catch()` errors, non-exhaustive switches, `@ts-ignore`; `lint-kit check` only ([details](#check-a-repository)) |
+| `test-honesty` | oxlint | tests that sleep, poll a spy, retry or raise their timeout, assert inside a branch, assert a constant or assert nothing; `lint-kit check` only |
+| `ai-shortcuts` | oxlint | placeholder stubs, a hard-coded result when a test runner is detected, secrets that fall back to a literal, swallowed rejections, imports nothing declares; `lint-kit check` only |
+| `integrity` | ai-guard | a branch that weakens its own checks: skipped or deleted tests, downgraded configs, removed CI steps, a suppression added without a reason; `lint-kit check` only |
 | `fastapi` | flake8 | FAP001–017: blocking calls reached from `async def`, Pydantic v1 config, `...` defaults, `Annotated` dependencies, router-level guards, bare status codes… |
 | `typecheck` | svelte-check, pyright | the type checkers, as lefthook pre-push steps: `svelte-check --tsgo` (TypeScript 7's Go compiler) for Svelte projects, `pyright` for Python ones |
 | `structure` | fallow, `structure_check.py` | lefthook pre-push steps that fail when a branch adds complexity, duplication, an import cycle or dead code its base did not have, and never on what was already there ([docs](docs/structure.md)) |
@@ -147,6 +150,9 @@ run:
 | ESLint sets | ESLint with only lint-kit's rules and the options `init` writes, on the files git knows (tracked, or untracked and not ignored). The project's own ESLint config is not read, so its other rules do not report and its plugins need not be installed. |
 | `slop-patterns` | oxlint with only the slop-patterns plugin. Named in `--sets`, it runs in every JS project, not only those that depend on oxlint. |
 | `type-safety` | Only `check` runs it; `init` has nothing to install for it. oxlint's type-aware rules, with lint-kit's [tsrs](https://oxc.rs/docs/guide/usage/typechecker) reading the types through the project's `tsconfig.json`: unhandled promises (`no-floating-promises`, `no-misused-promises`), thrown non-errors (`only-throw-error`, test files exempt), an untyped `.catch()` error (`use-unknown-in-catch-callback-variable`), a `switch` that misses a member of its union, `@ts-ignore` and an `@ts-expect-error` with no reason (`ban-ts-comment`), `eval` and a module importing itself. The rules that find defects from [@cloudflare/oxlint-config](https://github.com/cloudflare/oxlint-config): 92 findings over JewelryX's frontend packages, where the preset's assertion, `any` and import-style rules add about 4,500. In each project that depends on TypeScript. |
+| `test-honesty` | oxlint with the test rules [anti-slop](https://github.com/K-Mistele/anti-slop) takes from [@interfere/landmines](https://github.com/interfere-inc/landmines) and [eslint-plugin-ai-guard](https://github.com/ai-guard-dev/eslint-plugin-ai-guard): a fixed sleep or Playwright timed wait, a poll on a spy, retries and raised timeouts, MSW that lets unmocked requests through, an `expect` behind a branch, an assertion of a constant, a test with no assertion. In each project with a test runner (Vitest, Jest, Playwright, Mocha, AVA). Over JewelryX's frontend packages: 61 raised timeouts, 36 sleeps, 29 conditional assertions, 27 polls. |
+| `ai-shortcuts` | oxlint with ai-guard's `no-placeholder-implementation`, `no-test-env-branch`, `no-silent-fallback` and `no-undeclared-import`, and landmines' `no-silent-catch`. In every JS project. `no-silent-fallback` also reports a `catch` that returns empty data, which `error-handling` reports too. |
+| `integrity` | `ai-guard integrity --enforce` against the base (skipped, focused or deleted tests, new suppressions, downgraded ESLint, TypeScript and coverage settings, weakened scripts, removed CI steps, hook bypasses), then every eslint-, oxlint- or `noqa` suppression the branch adds without a reason (` -- why`; `# noqa: X — why`). ai-guard's `--accept <#fingerprint>` records an intended change in `.ai-guard-baseline.json`. |
 | `fastapi` | flake8 with the FAP plugin, ruff's `FAST` and `ASYNC` rules, and `check-deps` when `pyproject.toml` has `[tool.fastapi-rules]`. Without that table, FAP checks the package that creates `FastAPI()`. |
 | `typecheck` | `svelte-kit sync` and svelte-check (the project's own, with `--tsgo` when it has TypeScript 7; else lint-kit's), which need the project's `node_modules`; pyright in a throwaway uv environment with the project's dependencies (from `uv.lock` when there is one). |
 | `structure` | `fallow audit` (with the config `init` would write, when the project has none) and `structure_check.py`, against the base. |
@@ -279,8 +285,7 @@ file.
 	"ignorePatterns": ["tools/oxlint/slop-patterns/**"],
 	"jsPlugins": [{ "name": "slop-patterns", "specifier": "./tools/oxlint/slop-patterns/index.ts" }],
 	"rules": {
-		"slop-patterns/no-trivial-wrapper": "warn",
-		"slop-patterns/no-chained-type-assertions": "warn"
+		"slop-patterns/no-trivial-wrapper": "warn"
 	}
 }
 ```
@@ -338,7 +343,10 @@ and `set` forward to a `Map` because they must mirror the real signature — and
 where SvelteKit names the matchers and calls them from the router. A file beside that folder
 (`src/params.ts`) is not a matcher and is still reported.
 
-`no-chained-type-assertions` reports two or more assertions nested in one expression
+`no-chained-type-assertions` is no longer wired by `init` or run by `check`:
+[anti-slop](https://github.com/K-Mistele/anti-slop) has the same rule, and a repository that
+runs both was told twice. The plugin still exports it, so a config that names it keeps loading;
+delete the entry once anti-slop's runs. It reports two or more assertions nested in one expression
 (`input as unknown as User`, `<Config><unknown>input`). The first discards everything the value's
 type said, so nothing downstream is checked and the second is a claim no one verified. A single
 assertion passes, and so does a chain of nothing but `as const`. It leaves test files alone too,

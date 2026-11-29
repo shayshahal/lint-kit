@@ -44,12 +44,25 @@ export const SETS = {
 	'error-handling': { kind: 'eslint', about: 'catch blocks that drop, only log, or stringify the error' },
 	prose: { kind: 'eslint', about: 'inflated vocabulary in comments, and // comments that should be JSDoc (ask for it)' },
 	vitest: { kind: 'eslint', about: 'focused tests and unawaited async assertions in the project tests (Vitest, ask for it)' },
-	'slop-patterns': { kind: 'oxlint', about: 'a function that only forwards its arguments, and assertions that discard a type (oxlint)' },
-	// Only `lint-kit check` runs it: its rules need type information (tsrs), which a repository's
-	// own oxlint run does not have unless it installs and enables a backend itself.
+	'slop-patterns': { kind: 'oxlint', about: 'a function that only forwards its arguments to another (oxlint)' },
+	// The `check` sets: only `lint-kit check` runs them, from its own dependencies, so `init` has
+	// nothing to install. type-safety needs type information (tsrs), which a repository's own oxlint
+	// run does not have unless it installs and enables a backend itself.
 	'type-safety': {
 		kind: 'check',
 		about: 'unhandled promises, thrown non-errors, non-exhaustive switches, @ts-ignore (oxlint, type-aware; lint-kit check only)',
+	},
+	'test-honesty': {
+		kind: 'check',
+		about: 'tests that sleep, poll, retry, raise their timeout, or assert nothing real (oxlint; lint-kit check only)',
+	},
+	'ai-shortcuts': {
+		kind: 'check',
+		about: 'placeholders, test-runner shortcuts, silent fallbacks, undeclared imports (oxlint; lint-kit check only)',
+	},
+	integrity: {
+		kind: 'check',
+		about: 'a branch that weakens its own checks: skipped tests, downgraded configs, reasonless suppressions (lint-kit check only)',
 	},
 	fastapi: { kind: 'python', about: 'FastAPI rules ruff lacks, as a flake8 plugin (FAP001-017)' },
 	typecheck: { kind: 'typecheck', about: 'svelte-check --tsgo and pyright before each push (lefthook)' },
@@ -776,8 +789,12 @@ const pluginEntry = (specifier, ts) =>
 /**
  * The set's rules, each at `warn`: any of them can be right about a framework shape the rule
  * cannot see, so none of them gates a hook (docs/enforcement.md).
+ *
+ * `no-chained-type-assertions` is no longer wired: anti-slop (github.com/K-Mistele/anti-slop),
+ * which JewelryX vendors, has the same rule, and a repository running both was told twice. The
+ * plugin still exports it, so a config an earlier init wrote keeps loading.
  */
-const SLOP_RULES = ['no-trivial-wrapper', 'no-chained-type-assertions'];
+const SLOP_RULES = ['no-trivial-wrapper'];
 
 /** One `rules` entry, annotated the way the configs in the wild are. */
 const ruleEntry = (name, comment) =>

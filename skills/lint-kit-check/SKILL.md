@@ -27,8 +27,11 @@ Two branches:
      say what is wrong; the rule's page is `https://oxc.rs/docs/guide/usage/linter/rules/<plugin>/<rule>`.
    - `unused-directive`, or `Unused eslint-disable directive`: the comment suppresses nothing.
      Delete it.
-   - A tool's own output (fallow, structure_check.py, flake8 FAP, pyright, svelte-check): read it
-     above the summary, under its `━━` header.
+   - A tool's own output (fallow, structure_check.py, flake8 FAP, pyright, svelte-check, ai-guard
+     integrity): read it above the summary, under its `━━` header.
+   - An `ai-guard integrity` finding (a skipped or deleted test, a downgraded config, a removed CI
+     step): restore the check. When the person confirms the change is intended, record it with
+     the `ai-guard integrity --accept <#fingerprint>` the output prints.
 3. When a finding is wrong about this code, suppress that one line and say why, naming the rule:
    `// eslint-disable-next-line error-handling/no-swallowed-catch -- the caller shows the error`
    (`# noqa: FAP001 — reason` in Python). A suppression that names no rule is not one the check

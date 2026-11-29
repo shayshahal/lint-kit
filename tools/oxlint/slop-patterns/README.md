@@ -56,7 +56,6 @@ about half are clear renames and half are getters and setters for one field
 	"jsPlugins": [{ "name": "slop-patterns", "specifier": "./tools/oxlint/slop-patterns/index.ts" }],
 	"rules": {
 		// TODO(slop-patterns-error): N findings — raise to error once they are cleaned up.
-		"slop-patterns/no-chained-type-assertions": "warn",
 		"slop-patterns/no-trivial-wrapper": "warn"
 	},
 	"overrides": [
@@ -68,6 +67,10 @@ about half are clear renames and half are getters and setters for one field
 Fixtures and how to run them: `fixtures/no-trivial-wrapper/README.md`.
 
 ## no-chained-type-assertions
+
+Superseded: [anti-slop](https://github.com/K-Mistele/anti-slop) has the same rule, so `init` no
+longer wires this one and `lint-kit check` does not run it. It stays exported so that a config
+which names it keeps loading.
 
 Two or more assertions nested in one expression: `input as unknown as User`,
 `<Config><unknown>input`, or three deep. The first assertion throws away everything the

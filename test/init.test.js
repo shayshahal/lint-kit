@@ -575,8 +575,7 @@ test('a CommonJS config is inserted into after module.exports =', () => {
 		'\tjsPlugins: [{ name: "slop-patterns", specifier: "./x.cjs" }],',
 		'\trules: {',
 		'\t\t"no-console": "error",',
-		'\t\t"slop-patterns/no-trivial-wrapper": "warn", // TODO(slop-patterns-error): raise once the findings are cleaned up',
-		'\t\t"slop-patterns/no-chained-type-assertions": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
+		'\t\t"slop-patterns/no-trivial-wrapper": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
 		'\t}',
 		'};',
 		'',
@@ -647,8 +646,7 @@ test('a TypeScript config with neither key gains both, inside defineConfig(', ()
 		'\tjsPlugins: [{ name: "slop-patterns", specifier: "./tools/oxlint/slop-patterns/index.ts" }],',
 		'\trules: {',
 		'\t\t"no-console": "error",',
-		'\t\t"slop-patterns/no-trivial-wrapper": "warn", // TODO(slop-patterns-error): raise once the findings are cleaned up',
-		'\t\t"slop-patterns/no-chained-type-assertions": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
+		'\t\t"slop-patterns/no-trivial-wrapper": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
 		'\t}',
 		'});',
 		'',
@@ -660,7 +658,7 @@ test('an entry inside a one-line object carries no comment that would swallow th
 	const after = patchOxlint('export default { rules: { "no-console": "error" } };\n', './x.ts', true);
 	assert.doesNotMatch(after, /\/\//, 'nothing after the inserted entry may become a comment');
 	assert.match(after, /"slop-patterns\/no-trivial-wrapper": "warn"/);
-	assert.match(after, /"slop-patterns\/no-chained-type-assertions": "warn"/);
+	assert.doesNotMatch(after, /no-chained-type-assertions/, "anti-slop's rule of the same name replaces it");
 	assert.match(after, /jsPlugins: \[\{ name: "slop-patterns", specifier: "\.\/x\.ts" \}\]/);
 	assert.match(after, /"no-console": "error",/, 'the comma goes before the new entry, not after the old one');
 });
@@ -689,8 +687,7 @@ test('an oxlint config that already lists plugins and rules gets one entry added
 		'  "rules": {',
 		'    "a/b": "error",',
 		'    "c/d": "warn", // TODO(a): 65 findings',
-		'    "slop-patterns/no-trivial-wrapper": "warn", // TODO(slop-patterns-error): raise once the findings are cleaned up',
-		'    "slop-patterns/no-chained-type-assertions": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
+		'    "slop-patterns/no-trivial-wrapper": "warn" // TODO(slop-patterns-error): raise once the findings are cleaned up',
 		'  },',
 		'  "jsPlugins": [',
 		'    {',
@@ -712,7 +709,7 @@ test('an oxlint config with no jsPlugins or rules gains both', () => {
 		// The rules object is created on one line, so its entry carries no `//` comment: anything
 		// after it on that line would be swallowed, closing brace included (#17).
 		'{',
-		'\t"rules": { "slop-patterns/no-trivial-wrapper": "warn", "slop-patterns/no-chained-type-assertions": "warn" },',
+		'\t"rules": { "slop-patterns/no-trivial-wrapper": "warn" },',
 		'\t"jsPlugins": [{ "name": "slop-patterns", "specifier": "./tools/oxlint/slop-patterns/index.ts" }],',
 		'	"ignorePatterns": ["dist/", "tools/oxlint/slop-patterns/**"]',
 		'}',
