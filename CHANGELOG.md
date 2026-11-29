@@ -4,7 +4,7 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
-## Unreleased
+## 0.6.1
 
 Fixes from running `lint-kit check --full` on JewelryX's dev branch, where each made the branch
 look worse than it is:
