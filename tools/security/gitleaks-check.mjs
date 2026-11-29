@@ -186,24 +186,8 @@ function attributeTreeFindings(scan, treeFindings, mergeBase) {
 	const hazard = checkWorkingTreeConversion(scan.source, converted);
 	if (!hazard.ok) return hazard;
 
-	// `--text --no-textconv` forces a text diff: without it `*.ts binary` (or `-diff`, or a
-	// textconv driver) makes git print "Binary files ... differ" with no hunks, and a freshly added
-	// credential would have no added line to be attributed to.
-	const diff = gitRaw(scan.source, [
-		'-c',
-		'core.quotePath=false',
-		'diff',
-		'--text',
-		'--no-textconv',
-		'--unified=0',
-		'--no-color',
-		'--no-ext-diff',
-		'--no-prefix',
-		mergeBase,
-		'--',
-	]);
-	if (diff === null) return { ok: false, reason: `could not diff ${short(mergeBase)} against the working tree` };
-	const added = parseAddedLines(diff);
+	const added = addedLinesIn(scan.source, mergeBase, converted);
+	if (added === null) return { ok: false, reason: `could not diff ${short(mergeBase)} against the working tree` };
 
 	const introduced = [];
 	const inherited = [];
@@ -253,6 +237,47 @@ function isIntroduced(finding, addedLines, untrackedFiles, unreliable) {
 		if (number >= finding.startLine && number <= finding.endLine) return true;
 	}
 	return false;
+}
+
+/** Paths per `git diff`: well under Windows' 32,767-character command line. */
+const DIFF_BATCH = 100;
+
+/**
+ * The lines the branch added to `files` (tracked files with a finding), or null when git fails.
+ * Only those files: the whole branch's diff, binaries forced to text, can pass the longest string
+ * Node can hold (512 MB on a branch 25,000 files from its base). A file renamed on the branch is
+ * then all added lines, so its findings count as introduced: a wrong guess surfaces an inherited
+ * secret, never hides one.
+ */
+function addedLinesIn(source, mergeBase, files) {
+	const lines = new Map();
+	let unreliable = false;
+	for (let i = 0; i < files.length; i += DIFF_BATCH) {
+		// `--text --no-textconv` forces a text diff: without it `*.ts binary` (or `-diff`, or a
+		// textconv driver) makes git print "Binary files ... differ" with no hunks, and a freshly
+		// added credential would have no added line to be attributed to. Literal pathspecs: a file
+		// name is never a glob.
+		const diff = gitRaw(source, [
+			'--literal-pathspecs',
+			'-c',
+			'core.quotePath=false',
+			'diff',
+			'--text',
+			'--no-textconv',
+			'--unified=0',
+			'--no-color',
+			'--no-ext-diff',
+			'--no-prefix',
+			mergeBase,
+			'--',
+			...files.slice(i, i + DIFF_BATCH),
+		]);
+		if (diff === null) return null;
+		const batch = parseAddedLines(diff);
+		for (const [file, set] of batch.lines) lines.set(file, set);
+		unreliable ||= batch.unreliable;
+	}
+	return { lines, unreliable };
 }
 
 /**
@@ -360,11 +385,18 @@ function checkVersion(executable, source, timeoutMs) {
 	return { ok: true, version: reported };
 }
 
+/**
+ * Room for a large repository's output: spawnSync's default is 1 MB, and past it the call fails.
+ * A tracked-file list passes that at about 20,000 files.
+ */
+const MAX_OUTPUT = 1 << 30;
+
 /** Run a child process with no shell, a timeout, and the `GITLEAKS_*` environment removed. */
 function runCommand(command, args, cwd, timeoutMs, captureStdout = false) {
 	const result = spawnSync(command, args, {
 		cwd,
 		timeout: timeoutMs,
+		maxBuffer: MAX_OUTPUT,
 		encoding: 'utf8',
 		stdio: captureStdout ? ['ignore', 'pipe', 'ignore'] : 'ignore',
 		env: childEnvironment(),
@@ -416,6 +448,7 @@ function resolveCommit(source, ref) {
 function gitRaw(source, args) {
 	const result = spawnSync('git', args, {
 		cwd: source,
+		maxBuffer: MAX_OUTPUT,
 		encoding: 'utf8',
 		stdio: ['ignore', 'pipe', 'ignore'],
 		windowsHide: true,

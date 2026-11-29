@@ -24,8 +24,13 @@
  *   fastapi          flake8 with the FAP plugin, ruff's FAST and ASYNC rules, and check-deps when
  *                    the project classifies its dependencies ([tool.fastapi-rules]). Needs uv.
  *   typecheck        svelte-check (the project's, else lint-kit's), which needs the project's
- *                    node_modules; pyright through uv, in a throwaway environment with the
- *                    project's dependencies (from uv.lock when there is one).
+ *                    node_modules, except where tsconfig.json only lists references; pyright
+ *                    through uv, or mypy when the project configures mypy and not pyright, in a
+ *                    throwaway environment with the project's dependencies (from uv.lock when
+ *                    there is one).
+ *
+ * ESLint reads each Svelte project's own config (vite.config or svelte.config), so compiler
+ * options such as `experimental.async` apply. Generated files (`*.gen.*`) are not linted.
  *   structure        fallow audit and structure_check.py against the base.
  *   secret-scanning  gitleaks-check.mjs against the base (needs the pinned Gitleaks on PATH).
  *   policy-guard     policy-guard.mjs, when the repository has a lint-kit.policy.json.
@@ -105,6 +110,8 @@ const ESLINT_OPTIONS = {
 
 /** What ESLint and oxlint never read, beside what git ignores. */
 const BUILD_DIRS = ['build/', 'dist/', '.svelte-kit/', 'node_modules/', 'coverage/'];
+/** Generated sources (`client.gen.ts` from openapi-ts, `routeTree.gen.ts`): fixed in their generator. */
+const GENERATED = ['**/*.gen.*'];
 const SOURCE = /\.(?:[cm]?[jt]s|svelte)$/;
 
 // ── choosing ────────────────────────────────────────────────────────────────────
@@ -215,6 +222,25 @@ const header = (title) => say(`\n━━ ${title}`);
 
 // ── ESLint ──────────────────────────────────────────────────────────────────────
 
+const SVELTE_FILES = ['**/*.svelte', '**/*.svelte.ts', '**/*.svelte.js'];
+
+/**
+ * The project's Svelte config, from vite.config or svelte.config as svelte-check finds it, so the
+ * parser compiles with the project's compiler options (`experimental.async`, runes). Undefined when
+ * there is none, or it does not load (the project's dependencies are not installed): Svelte's
+ * defaults then, which the output says.
+ */
+async function projectSvelteConfig(project) {
+	const { loadConfig } = await import('@sveltejs/load-config');
+	const loaded = await loadConfig(project.dir, { traverse: false }).catch((error) => ({ error }));
+	if (loaded && 'config' in loaded) return loaded.config;
+	if (loaded?.error) {
+		const why = loaded.error instanceof Error ? loaded.error.message : String(loaded.error);
+		say(`the project's Svelte config did not load (${why.split('\n')[0]}): Svelte's default compiler options apply`);
+	}
+	return undefined;
+}
+
 /** The parser setup init writes for a new project, without the Svelte plugin's own rules. */
 async function parserSetup() {
 	const svelte = (await import('eslint-plugin-svelte')).default;
@@ -222,7 +248,7 @@ async function parserSetup() {
 	return [
 		...svelte.configs.base,
 		{
-			files: ['**/*.svelte', '**/*.svelte.ts', '**/*.svelte.js'],
+			files: SVELTE_FILES,
 			languageOptions: { parserOptions: { parser: tsParser, extraFileExtensions: ['.svelte'] } },
 		},
 		{
@@ -293,10 +319,12 @@ async function runEslint(projects, sets, inspection) {
 			const mod = (await import(pathToFileURL(path.join(SELF, 'tools', 'eslint', `${s}.mjs`)).href)).default;
 			configs.push(...mod.config({ ...ESLINT_OPTIONS[s], inspection }));
 		}
+		const svelteConfig = 'svelte' in p.deps ? await projectSvelteConfig(p) : undefined;
+		const projectSetup = svelteConfig ? [{ files: SVELTE_FILES, languageOptions: { parserOptions: { svelteConfig } } }] : [];
 		const eslint = new ESLint({
 			cwd: p.dir,
 			overrideConfigFile: true,
-			overrideConfig: [...setup, ...configs, { ignores: [...BUILD_DIRS, ...skip.map((s) => `${s}/`)] }],
+			overrideConfig: [...setup, ...projectSetup, ...configs, { ignores: [...BUILD_DIRS, ...GENERATED, ...skip.map((s) => `${s}/`)] }],
 			warnIgnored: false,
 			errorOnUnmatchedPattern: false,
 		});
@@ -529,7 +557,10 @@ async function runOxlint(projects, sets, tmp, args, inspection) {
 				...(typed ? { overrides: [{ files: TEST_FILES, rules: { 'typescript/only-throw-error': 'off' } }] } : {}),
 			}),
 		);
-		const ignores = [...BUILD_DIRS, ...nested(p, projects.js).map((s) => `${s}/`)].flatMap((g) => ['--ignore-pattern', `${g}**`]);
+		const ignores = [...BUILD_DIRS, ...nested(p, projects.js).map((s) => `${s}/`)]
+			.map((g) => `${g}**`)
+			.concat(GENERATED)
+			.flatMap((g) => ['--ignore-pattern', g]);
 		const argv = ['-c', config, '--format', 'json', '--report-unused-disable-directives-severity=error', ...(typed ? ['--type-aware'] : []), ...ignores, '.'];
 		say(`$ oxlint ${argv.join(' ')}`);
 		const done = spawnSync(process.execPath, [oxlint, ...argv], {
@@ -541,7 +572,8 @@ async function runOxlint(projects, sets, tmp, args, inspection) {
 		});
 		let report;
 		try {
-			report = JSON.parse(done.stdout);
+			// With nothing to lint, oxlint prints a line of prose before its report.
+			report = JSON.parse(done.stdout.slice(done.stdout.indexOf('{')));
 		} catch {
 			say(done.stdout?.trim() || `oxlint exited ${done.status} with no report`);
 			results.push({ ...result(label, p, 'fail', 'oxlint did not run'), sets: own });
@@ -606,10 +638,61 @@ function depsInstalled(project) {
 	}
 }
 
-function runTypecheck(projects, uv) {
+/**
+ * Whether the project's tsconfig.json only points at other projects (`"files": []` and
+ * `references`), as a workspace root's does: there is nothing of its own to type-check, and its
+ * references are checked as projects of their own.
+ */
+export function solutionOnly(dir) {
+	const text = read(path.join(dir, 'tsconfig.json'));
+	if (!text) return false;
+	const config = createRequire(import.meta.url)('jsonc-parser').parse(text);
+	const empty = (list) => Array.isArray(list) && list.length === 0;
+	return empty(config?.files) && config.include === undefined && Array.isArray(config.references) && config.references.length > 0;
+}
+
+/** The text of a `[name]` table in a TOML file, up to the next table. */
+function tomlTable(text, name) {
+	const lines = (text ?? '').split(/\r?\n/);
+	const start = lines.findIndex((l) => l.trim() === `[${name}]`);
+	if (start < 0) return null;
+	const end = lines.findIndex((l, i) => i > start && /^\s*\[/.test(l));
+	return lines.slice(start + 1, end < 0 ? undefined : end).join('\n');
+}
+
+/**
+ * The type checker a Python project is set up for: mypy when it configures mypy and not pyright,
+ * else pyright. Pyright on a mypy codebase reports what mypy and its plugins (pydantic's) accept:
+ * 5,260 errors on a backend where `mypy app --strict` finds none.
+ */
+export function pythonChecker(dir, pyproject) {
+	const has = (f) => fs.existsSync(path.join(dir, f));
+	const pyright = tomlTable(pyproject, 'tool.pyright') !== null || has('pyrightconfig.json');
+	const mypy =
+		tomlTable(pyproject, 'tool.mypy') !== null || has('mypy.ini') || has('.mypy.ini') || tomlTable(read(path.join(dir, 'setup.cfg')), 'mypy') !== null;
+	return mypy && !pyright ? 'mypy' : 'pyright';
+}
+
+/**
+ * What mypy checks: its configured `files`, else a FastAPI project's app package, else the
+ * project. From the project's own dependencies when it declares mypy, so its pinned version runs.
+ */
+function mypyArgs(py, cache) {
+	const files = /^\s*files\s*=/m.test(tomlTable(py.text, 'tool.mypy') ?? '');
+	const target = files ? [] : isFastapi(py) ? [findApp(py.dir)] : ['.'];
+	const declared = /["']mypy\b/.test(py.text);
+	return [...(declared ? [] : ['--with', 'mypy']), 'mypy', '--cache-dir', cache, ...target];
+}
+
+function runTypecheck(projects, uv, tmp) {
 	const results = [];
 	for (const p of projects.js.filter((j) => 'svelte' in j.deps)) {
 		header(`svelte-check · ${where(p)}`);
+		if (solutionOnly(p.dir)) {
+			say(`skipped: ${where(p)}/tsconfig.json only references other projects, which are checked on their own`);
+			results.push(result('typecheck (svelte-check)', p, 'skip', 'tsconfig.json only has references'));
+			continue;
+		}
 		if (!depsInstalled(p)) {
 			say(`skipped: ${where(p)} has no node_modules; install its dependencies first`);
 			results.push(result('typecheck (svelte-check)', p, 'skip', 'dependencies not installed'));
@@ -626,17 +709,18 @@ function runTypecheck(projects, uv) {
 				: exec(process.execPath, [path.join(dependency('svelte-check'), 'bin', 'svelte-check'), '--workspace', '.'], { cwd: p.dir });
 		results.push(fromCode('typecheck (svelte-check)', p, code));
 	}
-	for (const py of projects.py) {
-		header(`pyright · ${where(py)}`);
+	for (const [i, py] of projects.py.entries()) {
+		const checker = pythonChecker(py.dir, py.text);
+		header(`${checker} · ${where(py)}`);
 		if (!uv) {
-			results.push(result('typecheck (pyright)', py, 'skip', 'uv not found'));
+			results.push(result(`typecheck (${checker})`, py, 'skip', 'uv not found'));
 			continue;
 		}
 		// The project and its dependencies in a throwaway environment, so imports resolve and nothing
-		// (.venv, uv.lock) is written to the project; from its lock file when it has one.
+		// (.venv, uv.lock, .mypy_cache) is written to the project; from its lock file when it has one.
 		const locked = fs.existsSync(path.join(py.dir, 'uv.lock')) ? ['--frozen'] : [];
-		const argv = ['run', '--isolated', ...locked, '--with', 'pyright', 'pyright'];
-		results.push(fromCode('typecheck (pyright)', py, exec('uv', argv, { cwd: py.dir })));
+		const tool = checker === 'mypy' ? mypyArgs(py, path.join(tmp, `mypy-cache-${i}`)) : ['--with', 'pyright', 'pyright'];
+		results.push(fromCode(`typecheck (${checker})`, py, exec('uv', ['run', '--isolated', ...locked, ...tool], { cwd: py.dir })));
 	}
 	return results;
 }
@@ -814,7 +898,7 @@ export async function check(args) {
 		if (sets.includes('vitest') && projects.js.some((p) => ESLINT_FOR.vitest(p.deps))) results.push(...(await runQuarantine(repo)));
 		results.push(...(await runOxlint(projects, sets, tmp, args, inspection)));
 		if (sets.includes('fastapi')) results.push(...runFastapi(projects, tmp, uv));
-		if (sets.includes('typecheck')) results.push(...runTypecheck(projects, uv));
+		if (sets.includes('typecheck')) results.push(...runTypecheck(projects, uv, tmp));
 		if (base === null) results.push(...branchSets.map((s) => result(s, null, 'fail', 'no base to compare with')));
 		else {
 			if (sets.includes('structure')) results.push(...runStructure(repo, projects, base, tmp, uv));

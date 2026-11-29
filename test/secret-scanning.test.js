@@ -47,6 +47,54 @@ test('branch mode fails an untracked credential without printing the matched val
 	for (const value of [INTRODUCED, DUMMY, INHERITED]) assert.doesNotMatch(result.output, new RegExp(value));
 });
 
+test('branch mode reads a tracked-file list over 1 MB', () => {
+	const repository = createRepository('many-files');
+	addCleanFixture(repository);
+	// 12,000 names of 90 characters: about 1.1 MB from `git ls-files -z`.
+	const dir = path.join(repository, 'generated');
+	fs.mkdirSync(dir);
+	for (let i = 0; i < 12_000; i++) fs.writeFileSync(path.join(dir, `${String(i).padStart(5, '0')}-${'x'.repeat(75)}.txt`), '');
+	const base = commitAll(repository, 'base');
+	writeCredentialFile(repository, 'introduced.ts', INTRODUCED);
+
+	const result = scan(repository, ['--base', base]);
+
+	assert.equal(result.code, 1, result.output);
+	assert.match(result.stdout, /introduced 1, inherited 0/);
+});
+
+test('branch mode attributes findings in more files than one diff takes', () => {
+	const repository = createRepository('many-findings');
+	addCleanFixture(repository);
+	// Inherited: committed on the base, then a line added after it on the branch.
+	for (let i = 0; i < 120; i++) writeCredentialFile(repository, `old/${i}.ts`, INHERITED);
+	const base = commitAll(repository, 'base');
+	for (let i = 0; i < 120; i++) fs.appendFileSync(path.join(repository, `old/${i}.ts`), 'export const touched = 1;\n');
+	for (let i = 0; i < 130; i++) writeCredentialFile(repository, `new/${i}.ts`, INTRODUCED);
+	commitAll(repository, 'branch');
+
+	const result = scan(repository, ['--base', base]);
+
+	assert.equal(result.code, 1, result.output);
+	assert.match(result.stdout, /introduced 130, inherited 120/);
+});
+
+test("installed packages in a Windows virtual environment are not scanned; the project's own files are", () => {
+	const repository = createRepository('windows-venv');
+	addCleanFixture(repository);
+	writeFile(repository, '.gitignore', '.venv/\n');
+	const base = commitAll(repository, 'base');
+	// uv on Windows: <venv>/Lib/site-packages, which Gitleaks' default venv paths (lib/python3.x) miss.
+	writeCredentialFile(repository, '.venv/Lib/site-packages/botocore/example.py', INTRODUCED);
+	writeCredentialFile(repository, 'lib/site-packages-notes.ts', INTRODUCED);
+
+	const result = scan(repository, ['--base', base]);
+
+	assert.equal(result.code, 1, result.output);
+	assert.match(result.stdout, /introduced generic-api-key lib\/site-packages-notes\.ts:1/);
+	assert.match(result.stdout, /introduced 1, inherited 0/);
+});
+
 test('branch mode passes a clean branch and its documented allowlisted dummy value', () => {
 	const repository = createRepository('clean-branch');
 	addCleanFixture(repository);

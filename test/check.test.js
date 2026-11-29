@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { checkSets, reasonlessSuppression } from '../bin/check.js';
+import { checkSets, pythonChecker, reasonlessSuppression, solutionOnly } from '../bin/check.js';
 import { findProjects, main } from '../bin/lint-kit.js';
 
 // Outside this repository: `check` brings its own rules and parsers, and must not need the
@@ -102,6 +102,55 @@ test('by default only what the branch added is reported', async () => {
 	assert.doesNotMatch(out, /Name\.svelte/);
 	const full = await check(dir, '--full', '--sets', 'svelte-skills');
 	assert.match(full.out, /Name\.svelte/);
+});
+
+test("ESLint compiles .svelte files with the project's Svelte config", async () => {
+	const component = '<script lang="ts">\n\tconst data = await Promise.resolve(1);\n</script>\n\n<p>{data}</p>\n';
+	const files = {
+		'package.json': JSON.stringify({ type: 'module', devDependencies: { svelte: '^5' } }),
+		'src/lib/Async.svelte': component,
+	};
+	const bare = await check(repo('svelte-default', files), '--full', '--sets', 'svelte-skills');
+	assert.match(bare.out, /experimental\.async/, 'without the config, top-level await does not compile');
+	const dir = repo('svelte-config', {
+		...files,
+		'svelte.config.js': 'export default { compilerOptions: { experimental: { async: true } } };\n',
+	});
+	const { code, out } = await check(dir, '--full', '--sets', 'svelte-skills');
+	assert.equal(code, 0, out);
+});
+
+test('generated files (*.gen.*) are not linted', async () => {
+	const swallowed = 'export async function get() {\n\ttry {\n\t\treturn await fetch("/x");\n\t} catch (e) {\n\t\tconsole.error(e);\n\t}\n}\n';
+	const dir = repo('generated', {
+		'package.json': JSON.stringify({ devDependencies: { typescript: '^5' } }),
+		'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, module: 'nodenext' } }),
+		'src/client.gen.ts': `${swallowed}export function load() {\n\tget();\n}\n`,
+	});
+	const { code, out } = await check(dir, '--full', '--sets', 'error-handling,type-safety');
+	assert.equal(code, 0, out);
+});
+
+test('a tsconfig.json with only references has nothing of its own to check', () => {
+	const dir = path.join(TMP, 'solution');
+	fs.mkdirSync(dir, { recursive: true });
+	const write = (text) => fs.writeFileSync(path.join(dir, 'tsconfig.json'), text);
+	write('{\n\t// the workspace\n\t"files": [],\n\t"references": [{ "path": "./packages/web" }],\n}\n');
+	assert.equal(solutionOnly(dir), true);
+	write('{ "files": [], "include": ["src"], "references": [{ "path": "./a" }] }');
+	assert.equal(solutionOnly(dir), false);
+	write('{ "compilerOptions": { "strict": true } }');
+	assert.equal(solutionOnly(dir), false);
+});
+
+test('a Python project set up for mypy is checked with mypy, otherwise pyright', () => {
+	const dir = path.join(TMP, 'python-checker');
+	fs.mkdirSync(dir, { recursive: true });
+	assert.equal(pythonChecker(dir, '[project]\nname = "x"\n'), 'pyright');
+	assert.equal(pythonChecker(dir, '[tool.mypy]\nstrict = true\nplugins = ["pydantic.mypy"]\n'), 'mypy');
+	assert.equal(pythonChecker(dir, '[tool.mypy]\nstrict = true\n\n[tool.pyright]\nstrict = ["app"]\n'), 'pyright');
+	fs.writeFileSync(path.join(dir, 'mypy.ini'), '[mypy]\nstrict = True\n');
+	assert.equal(pythonChecker(dir, '[project]\nname = "x"\n'), 'mypy');
 });
 
 test('a branch whose diff passes 1 MB is still held to its own lines', async () => {
