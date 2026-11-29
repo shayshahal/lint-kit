@@ -4,7 +4,10 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
-## Unreleased
+## 0.6.0
+
+`lint-kit check` gains three sets from anti-slop's selection: tests that prove nothing, code that
+only looks finished, and branches that weaken their own checks.
 
 - **Three `check` sets from [anti-slop](https://github.com/K-Mistele/anti-slop)'s selection**, run
   from npm dependencies with nothing vendored. `test-honesty`: @interfere/landmines' and
