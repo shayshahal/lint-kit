@@ -4,6 +4,22 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+- **Three `check` sets from [anti-slop](https://github.com/K-Mistele/anti-slop)'s selection**, run
+  from npm dependencies with nothing vendored. `test-honesty`: @interfere/landmines' and
+  eslint-plugin-ai-guard's rules for tests that sleep, poll a spy, retry, raise their timeout,
+  assert behind a branch, assert a constant or assert nothing. `ai-shortcuts`: placeholder stubs,
+  test-runner shortcuts, secrets that fall back to a literal, swallowed rejections and undeclared
+  imports. `integrity`: `ai-guard integrity --enforce` against the base, and every eslint-, oxlint-
+  or `noqa` suppression the branch adds without a reason.
+- **`slop-patterns/no-chained-type-assertions` is no longer wired**: anti-slop has the same rule,
+  and a repository running both was told twice. The plugin still exports it, so existing configs
+  keep loading.
+- Fixed: `inspection: 'branch'` read the branch's diff through a 1 MB buffer, so on a branch whose
+  diff was larger every ESLint report fell back to the whole file. This was true of the hooks
+  `init` installs as well as of `check`.
+
 ## 0.5.0
 
 `lint-kit check` runs every set in one command, with nothing installed into the repository, and a

@@ -6,8 +6,9 @@
  *   lint-kit check [--sets a,b] [--skip a,b] [--base <branch>] [--full] [--cwd <dir>]
  *
  * The sets are the ones `init` installs, chosen the same way: from each project's dependencies,
- * plus the opt-in sets the repository already installed; and type-safety, which only `check`
- * runs. `--sets` names them instead, `--skip` leaves some out. Each runs in each project it fits:
+ * plus the opt-in sets the repository already installed; and the sets only `check` runs
+ * (type-safety, test-honesty, ai-shortcuts, integrity). `--sets` names them instead, `--skip`
+ * leaves some out. Each runs in each project it fits:
  *
  *   ESLint sets      ESLint with only lint-kit's rules, on the files git knows (tracked or not
  *                    ignored), with the options `init` writes. A project's own ESLint config is
@@ -16,6 +17,10 @@
  *   type-safety      oxlint's type-aware rules for unhandled promises, thrown non-errors,
  *                    non-exhaustive switches and @ts-ignore, through tsrs; needs a tsconfig.json.
  *                    In a project that depends on TypeScript.
+ *   test-honesty     oxlint with landmines' and ai-guard's rules for tests that sleep, poll, retry
+ *                    or assert nothing real. In a project with a test runner.
+ *   ai-shortcuts     oxlint with ai-guard's and landmines' rules for placeholders, test-runner
+ *                    shortcuts, silent fallbacks and undeclared imports. In every JS project.
  *   fastapi          flake8 with the FAP plugin, ruff's FAST and ASYNC rules, and check-deps when
  *                    the project classifies its dependencies ([tool.fastapi-rules]). Needs uv.
  *   typecheck        svelte-check (the project's, else lint-kit's), which needs the project's
@@ -24,6 +29,8 @@
  *   structure        fallow audit and structure_check.py against the base.
  *   secret-scanning  gitleaks-check.mjs against the base (needs the pinned Gitleaks on PATH).
  *   policy-guard     policy-guard.mjs, when the repository has a lint-kit.policy.json.
+ *   integrity        ai-guard integrity against the base, and the suppressions the branch adds
+ *                    without a reason.
  *
  * Every lint finding is an error, and like the hooks `init` wires, only what the branch changed
  * since its base is reported (`inspection: 'branch'`, which the oxlint sets are held to as well);
@@ -118,6 +125,10 @@ export function checkSets(args, repo, projects) {
 		),
 		...Object.fromEntries(Object.keys(OXLINT_FOR).map((s) => [s, had.oxlint(s) || projects.js.some((p) => OXLINT_FOR[s](p.deps))])),
 		'type-safety': anyDep('typescript'),
+		'test-honesty': projects.js.some((p) => OXLINT_SETS['test-honesty'].fits(p)),
+		'ai-shortcuts': projects.js.length > 0,
+		// Only in a git repository: it reads what the branch changed.
+		integrity: gitRoot(repo) !== null,
 		fastapi,
 		typecheck: had.typecheck || anyDep('svelte') || fastapi,
 		structure: had.structure || anyDep('svelte') || anyDep('typescript') || fastapi,
@@ -323,7 +334,7 @@ async function runQuarantine(repo) {
  */
 const SLOP_RULES = {
 	'slop-patterns/no-trivial-wrapper': 'error',
-	'slop-patterns/no-chained-type-assertions': 'error',
+	// Not no-chained-type-assertions: anti-slop has the same rule, and JewelryX runs anti-slop.
 };
 /**
  * type-safety: the bugs a type checker can see and the compiler does not report. From
@@ -353,9 +364,52 @@ const TYPE_SAFETY_RULES = {
 /** Tests throw what they like: an assertion library's failures need not be Error objects. */
 const TEST_FILES = ['**/*.{test,spec,integration,e2e}.{ts,tsx,mts,cts,js,mjs}', '**/__tests__/**'];
 
+/**
+ * test-honesty: tests that pass by luck, by retrying, or whatever the code does. The test rules
+ * anti-slop (github.com/K-Mistele/anti-slop) takes from @interfere/landmines and
+ * eslint-plugin-ai-guard, plus landmines' assertions behind a branch. Not landmines' cold-start,
+ * cold-import and imported-mutation rules, which are about test speed and isolation rather than
+ * honesty, nor no-test-doubles, which forbids the module mocks most suites are built on. Over
+ * JewelryX's frontend packages: 61 raised timeouts, 36 fixed sleeps, 29 conditional assertions,
+ * 27 polls on a spy.
+ */
+const TEST_HONESTY_RULES = {
+	'landmines/no-fixed-sleep': 'error',
+	'landmines/no-unsignaled-poll': 'error',
+	'landmines/no-flake-masking': 'error',
+	'landmines/strict-msw': 'error',
+	'landmines/no-conditional-expect': 'error',
+	'ai-guard/no-assertionless-test': 'error',
+	'ai-guard/no-tautological-assertion': 'error',
+};
+/**
+ * ai-shortcuts: code that makes a task look finished: a placeholder or stub left behind, a
+ * hard-coded result when a test runner is detected, a secret that falls back to a literal or a
+ * failure turned into empty data, a promise whose rejection is thrown away, and an import of a
+ * package nothing declares (slopsquatting). From eslint-plugin-ai-guard and @interfere/landmines,
+ * as anti-slop selects them.
+ */
+const AI_SHORTCUT_RULES = {
+	'ai-guard/no-placeholder-implementation': 'error',
+	'ai-guard/no-test-env-branch': 'error',
+	'ai-guard/no-silent-fallback': 'error',
+	'ai-guard/no-undeclared-import': 'error',
+	'landmines/no-silent-catch': 'error',
+};
+/** The dependencies a project runs its tests with: test-honesty fits where one is. */
+const TEST_RUNNERS = ['vitest', 'jest', '@playwright/test', 'playwright', 'mocha', 'ava'];
+
 const OXLINT_SETS = {
 	'slop-patterns': { rules: SLOP_RULES, fits: (p) => OXLINT_FOR['slop-patterns'](p.deps) },
 	'type-safety': { rules: TYPE_SAFETY_RULES, fits: (p) => 'typescript' in p.deps },
+	'test-honesty': { rules: TEST_HONESTY_RULES, fits: (p) => TEST_RUNNERS.some((d) => d in p.deps) },
+	'ai-shortcuts': { rules: AI_SHORTCUT_RULES, fits: () => true },
+};
+
+/** The plugin each rule prefix loads from: the npm ones from lint-kit's own dependencies. */
+const PLUGIN_ENTRIES = {
+	landmines: () => require.resolve('@interfere/landmines'),
+	'ai-guard': () => require.resolve('eslint-plugin-ai-guard'),
 };
 
 /**
@@ -442,8 +496,15 @@ async function runOxlint(projects, sets, tmp, args, inspection) {
 	if (!lints.length) return [];
 	const oxlint = path.join(dependency('oxlint'), 'bin', 'oxlint');
 	const { branchChanges, onBranch } = await import(inspectionUrl);
-	// An absolute specifier: oxlint resolves a relative one from the config's folder.
-	const specifier = wanted.includes('slop-patterns') ? posix(pluginCopy(tmp)) : null;
+	// Absolute specifiers: oxlint resolves a relative one from the config's folder.
+	const entries = {
+		...(wanted.includes('slop-patterns') ? { 'slop-patterns': posix(pluginCopy(tmp)) } : {}),
+		...Object.fromEntries(Object.entries(PLUGIN_ENTRIES).map(([name, entry]) => [name, () => posix(entry())])),
+	};
+	const jsPlugins = (rules) =>
+		[...new Set(Object.keys(rules).map((r) => r.split('/')[0]))]
+			.filter((name) => name in entries)
+			.map((name) => ({ name, specifier: typeof entries[name] === 'function' ? entries[name]() : entries[name] }));
 	const launcher = wanted.includes('type-safety') ? tsrsLauncher(tmp) : null;
 	const results = [];
 	for (const [i, { p, own }] of lints.entries()) {
@@ -463,7 +524,7 @@ async function runOxlint(projects, sets, tmp, args, inspection) {
 				// Only these rules: with no category on, no oxlint default joins in and no upgrade adds one.
 				plugins: ['typescript', 'import'],
 				categories: { correctness: 'off' },
-				...(own.includes('slop-patterns') ? { jsPlugins: [{ name: 'slop-patterns', specifier }] } : {}),
+				jsPlugins: jsPlugins(rules),
 				rules,
 				...(typed ? { overrides: [{ files: TEST_FILES, rules: { 'typescript/only-throw-error': 'off' } }] } : {}),
 			}),
@@ -644,6 +705,70 @@ function runPolicy(repo, base) {
 	return [fromCode('policy-guard', null, code, code === 2 ? 'could not run (exit 2)' : `exit ${code}`)];
 }
 
+// ── integrity ───────────────────────────────────────────────────────────────────
+
+/** Source files a suppression comment can sit in. */
+const SUPPRESSIBLE = /\.(?:[cm]?[jt]sx?|svelte|vue|py)$/;
+/** A disable directive in a JS comment, and whatever follows the keyword on its line. */
+const JS_DIRECTIVE = /(?:\/\/|\/\*|<!--)\s*((?:eslint|oxlint)-disable(?:-next-line|-line)?)\b(.*)$/;
+/** A `# noqa`, with or without codes, and whatever follows them. */
+const NOQA = /#\s*noqa\b(?::\s*[A-Z]+[0-9A-Za-z]*(?:\s*,\s*[A-Z]+[0-9A-Za-z]*)*)?(.*)$/;
+
+/**
+ * The suppression a line adds without saying why, or null. ESLint and oxlint read a reason after
+ * ` -- `; lint-kit's Python convention is `# noqa: FAP001 — reason` (or `--`).
+ */
+export function reasonlessSuppression(line, python) {
+	if (python) {
+		const noqa = NOQA.exec(line);
+		return noqa && !/^\s*(?:—|--?)\s*\S/.test(noqa[1]) ? noqa[0].trim() : null;
+	}
+	const found = JS_DIRECTIVE.exec(line);
+	if (!found) return null;
+	const rest = found[2].replace(/\s*(?:\*\/|-->)\s*$/, '');
+	return /\s--\s+\S/.test(` ${rest}`) ? null : `${found[1]}${rest}`.trim();
+}
+
+/**
+ * integrity: the branch weakens no check. Two parts. `ai-guard integrity --enforce` reads the
+ * change for skipped, focused or deleted tests, new suppressions, downgraded configs, weakened
+ * package scripts, removed CI steps and hook bypasses. Then the lines the branch added are read
+ * for a disable comment that gives no reason, which anti-slop adds for what ai-guard does not
+ * read: an eslint-, oxlint- or noqa suppression is a decision, and a reviewer needs its why.
+ */
+async function runIntegrity(repo, base) {
+	const results = [];
+	header(`ai-guard integrity · against ${base}`);
+	const pkg = dependency('eslint-plugin-ai-guard');
+	const cli = path.join(pkg, require(path.join(pkg, 'package.json')).bin['ai-guard']);
+	const code = exec(process.execPath, [cli, 'integrity', '--base', base, '--enforce'], { cwd: repo });
+	results.push(fromCode('integrity (ai-guard)', null, code));
+
+	header(`suppressions without a reason · against ${base}`);
+	const { branchChanges } = await import(inspectionUrl);
+	const state = branchChanges(repo, base);
+	if (!state) {
+		say(`the branch's changes against ${base} could not be read`);
+		return [...results, result('integrity (suppressions)', null, 'fail', 'could not read the diff')];
+	}
+	const found = [];
+	const files = [...new Set([...state.added.keys(), ...state.untracked])].filter((f) => SUPPRESSIBLE.test(f));
+	for (const file of files) {
+		const full = path.join(state.root, file);
+		if (!fs.existsSync(full)) continue;
+		const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+		const added = state.untracked.has(file) ? lines.map((_, i) => i + 1) : [...state.added.get(file)];
+		for (const n of added) {
+			const bare = reasonlessSuppression(lines[n - 1] ?? '', file.endsWith('.py'));
+			if (bare) found.push(`${file}:${n}  ${bare}`);
+		}
+	}
+	for (const f of found) say(f);
+	say(found.length ? `\n${found.length} added without a reason: fix the finding, or say why after \` -- \`` : 'every suppression the branch adds says why');
+	results.push(result('integrity (suppressions)', null, found.length ? 'fail' : 'pass', found.length ? `${found.length} without a reason` : ''));
+	return results;
+}
+
 // ── main ────────────────────────────────────────────────────────────────────────
 
 /** Whether git can resolve `ref` to a commit in `repo`. */
@@ -664,7 +789,7 @@ function checkBase(args, repo) {
 
 const MARK = { pass: '✔', fail: '✖', skip: '–' };
 /** The sets that compare the branch with its base, and cannot run without one. */
-const BRANCH_SETS = ['structure', 'secret-scanning', 'policy-guard'];
+const BRANCH_SETS = ['structure', 'secret-scanning', 'policy-guard', 'integrity'];
 
 export async function check(args) {
 	const cwd = path.resolve(args.cwd ?? '.');
@@ -695,6 +820,7 @@ export async function check(args) {
 			if (sets.includes('structure')) results.push(...runStructure(repo, projects, base, tmp, uv));
 			if (sets.includes('secret-scanning')) results.push(...runSecrets(repo, base));
 			if (sets.includes('policy-guard')) results.push(...runPolicy(repo, base));
+			if (sets.includes('integrity')) results.push(...(await runIntegrity(repo, base)));
 		}
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { checkSets } from '../bin/check.js';
+import { checkSets, reasonlessSuppression } from '../bin/check.js';
 import { findProjects, main } from '../bin/lint-kit.js';
 
 // Outside this repository: `check` brings its own rules and parsers, and must not need the
@@ -61,9 +61,9 @@ const SVELTE = {
 test('the sets come from the dependencies; --sets names them and --skip leaves some out', () => {
 	const dir = repo('sets', SVELTE);
 	const projects = findProjects(dir);
-	const all = ['svelte-skills', 'tailwind-patterns', 'error-handling', 'type-safety', 'typecheck', 'structure'];
+	const all = ['svelte-skills', 'tailwind-patterns', 'error-handling', 'type-safety', 'ai-shortcuts', 'integrity', 'typecheck', 'structure'];
 	assert.deepEqual(checkSets({}, dir, projects), all);
-	assert.deepEqual(checkSets({ skip: ['typecheck', 'structure'] }, dir, projects), all.slice(0, 4));
+	assert.deepEqual(checkSets({ skip: ['typecheck', 'structure'] }, dir, projects), all.slice(0, 6));
 	assert.deepEqual(checkSets({ sets: ['prose', 'svelte-skills'], skip: ['svelte-skills'] }, dir, projects), ['prose']);
 });
 
@@ -102,6 +102,16 @@ test('by default only what the branch added is reported', async () => {
 	assert.doesNotMatch(out, /Name\.svelte/);
 	const full = await check(dir, '--full', '--sets', 'svelte-skills');
 	assert.match(full.out, /Name\.svelte/);
+});
+
+test('a branch whose diff passes 1 MB is still held to its own lines', async () => {
+	const dir = repo('big-diff', SVELTE);
+	git(dir, 'checkout', '-q', '-b', 'feature');
+	const big = Array.from({ length: 40_000 }, (_, i) => `line ${i} of a generated file`).join('\n');
+	commit(dir, { 'data/big.txt': big, 'src/lib/New.svelte': '<script lang="ts">\n\texport let added: string;\n</script>\n\n<p>{added}</p>\n' }, 'feature');
+	const { out } = await check(dir, '--base', 'main', '--sets', 'svelte-skills');
+	assert.match(out, /New\.svelte/);
+	assert.doesNotMatch(out, /Name\.svelte/, 'the base-only finding stays out: the diff was read, not dropped');
 });
 
 test('a clean project passes', async () => {
@@ -209,6 +219,82 @@ test('an unused ESLint directive is reported when it names a rule that ran', asy
 	assert.equal(code, 1, out);
 	assert.match(out, /1:1 +error +Unused eslint-disable directive \(no problems were reported from 'error-handling\/no-swallowed-catch'\)/);
 	assert.doesNotMatch(out, /no-console|expect-expect/);
+});
+
+test('test-honesty and ai-shortcuts report tests that prove nothing and code that only looks finished', async () => {
+	const dir = repo('shortcuts', {
+		'package.json': JSON.stringify({ devDependencies: { vitest: '^4' } }),
+		'src/a.test.js': [
+			"import { test, expect } from 'vitest';",
+			"test('waits', async () => {",
+			'\tawait new Promise((r) => setTimeout(r, 200));',
+			'\texpect(true).toBe(true);',
+			'});',
+			"test('nothing', () => {});",
+			'',
+		].join('\n'),
+		'src/x.js': [
+			'export function todo() {',
+			"\tthrow new Error('Not implemented');",
+			'}',
+			"export const secret = process.env.JWT_SECRET || 'secret';",
+			'',
+		].join('\n'),
+	});
+	const { code, out } = await check(dir, '--full', '--sets', 'test-honesty,ai-shortcuts');
+	assert.equal(code, 1, out);
+	for (const rule of [
+		'landmines\\(no-fixed-sleep\\)',
+		'ai-guard\\(no-tautological-assertion\\)',
+		'ai-guard\\(no-assertionless-test\\)',
+		'ai-guard\\(no-placeholder-implementation\\)',
+		'ai-guard\\(no-silent-fallback\\)',
+	])
+		assert.match(out, new RegExp(rule));
+});
+
+test('a suppression needs a reason: ESLint and oxlint after ` -- `, noqa after a dash', () => {
+	assert.equal(reasonlessSuppression('// eslint-disable-next-line no-console', false), 'eslint-disable-next-line no-console');
+	assert.equal(reasonlessSuppression('x(); // oxlint-disable-line no-debugger', false), 'oxlint-disable-line no-debugger');
+	assert.equal(reasonlessSuppression('/* eslint-disable */', false), 'eslint-disable');
+	assert.equal(reasonlessSuppression('<!-- eslint-disable-next-line svelte/x -->', false), 'eslint-disable-next-line svelte/x');
+	assert.equal(reasonlessSuppression('// eslint-disable-next-line no-console -- the CLI prints', false), null);
+	assert.equal(reasonlessSuppression('/* eslint-disable no-var -- generated */', false), null);
+	assert.equal(reasonlessSuppression("const s = 'eslint-disable';", false), null);
+	assert.equal(reasonlessSuppression('import os  # noqa: F401', true), '# noqa: F401');
+	assert.equal(reasonlessSuppression('x = 1  # noqa', true), '# noqa');
+	assert.equal(reasonlessSuppression('time.sleep(1)  # noqa: FAP001 — a CLI, not a route', true), null);
+	assert.equal(reasonlessSuppression('time.sleep(1)  # noqa: FAP001 -- a CLI, not a route', true), null);
+	assert.equal(reasonlessSuppression('Suppress one line with `# noqa: FAP0xx — <reason>`', true), null);
+});
+
+test('integrity fails a branch that skips a test or adds a suppression without a reason', async () => {
+	const dir = repo('integrity', {
+		'package.json': JSON.stringify({ devDependencies: { vitest: '^4' } }),
+		'src/a.test.js': "import { test, expect } from 'vitest';\ntest('a', () => {\n\texpect(Math.abs(-1)).toBe(1);\n});\n",
+		'src/x.js': 'export const one = 1;\n',
+	});
+	git(dir, 'checkout', '-q', '-b', 'feature');
+	commit(
+		dir,
+		{
+			'src/a.test.js': "import { test, expect } from 'vitest';\ntest.skip('a', () => {\n\texpect(Math.abs(-1)).toBe(1);\n});\n",
+			'src/x.js': [
+				'// oxlint-disable-next-line no-debugger',
+				'export const one = 1;',
+				'// eslint-disable-next-line no-console -- printed on purpose',
+				'export const two = 2;',
+				'',
+			].join('\n'),
+		},
+		'feature',
+	);
+	const { code, out } = await check(dir, '--base', 'main', '--sets', 'integrity');
+	assert.equal(code, 1, out);
+	assert.match(out, /✖ integrity \(ai-guard\) · \.\s+exit 1/);
+	assert.match(out, /src\/x\.js:1 {2}oxlint-disable-next-line no-debugger/);
+	assert.doesNotMatch(out, /src\/x\.js:3/);
+	assert.match(out, /✖ integrity \(suppressions\) · \.\s+1 without a reason/);
 });
 
 test('fastapi: FAP finds the app package without [tool.fastapi-rules]', { skip: !UV && 'uv is not installed' }, async () => {

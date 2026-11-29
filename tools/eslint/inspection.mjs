@@ -48,9 +48,16 @@ function modeOf(context) {
 	return typeof named === 'string' ? { mode: named } : named;
 }
 
+/**
+ * Room for the whole diff: execFileSync's default is 1 MB, and a branch far from its base passes
+ * that (JewelryX's dev against main is 25,000 files). Over it the call throws, and every report
+ * fell back to the whole file.
+ */
+const MAX_OUTPUT = 1 << 30;
+
 function git(cwd, args) {
 	try {
-		const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] };
+		const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: MAX_OUTPUT };
 		return execFileSync('git', args, options);
 	} catch {
 		return null;
