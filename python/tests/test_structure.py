@@ -14,12 +14,16 @@ import pytest
 from structure_check import (
     cognitive_of,
     complexities,
+    deepest_functions,
     function_sloc,
     heavy_functions,
     imports_of,
     main,
+    measured_functions,
+    most_paths,
     scb_check_report,
     score_lines,
+    shown,
     sloc_lines,
     unquote_git_path,
 )
@@ -185,7 +189,9 @@ def test_deepening_nesting_that_was_already_over_the_cognitive_limit_passes(repo
     commit({"app/a.py": nested("buried", 6)})
     assert run(capsys) == (
         0,
-        "structure-check: 1 changed .py file(s), no new complexity, duplication or import cycles\n",
+        "app/a.py:1 buried: nesting 5 → 6, advisory\n"
+        "structure-check: 1 changed .py file(s), no new complexity, duplication or import cycles"
+        "; 1 advisory line(s) above, which never fail\n",
     )
 
 
@@ -505,7 +511,7 @@ def test_a_nested_function_is_named_on_its_own():
     """mccabe folds `inner` into `outer`; ruff's C901 reports both, and so does this. The
     numbers are C901's: `outer` 5, `inner` 3, `method` 3, `inside` 2. The third value is the
     cognitive complexity, and a nested function's branches count into the one enclosing it."""
-    found = complexities(NESTED)
+    found = {name: (m.line, m.complexity, m.cognitive) for name, m in complexities(NESTED).items()}
     assert found["outer"] == (1, 5, 3)  # its own `if`, plus inner's two
     assert found["outer.inner"] == (5, 3, 2)
     assert found["Holder.method"] == (16, 3, 1)  # no `if` of its own, only inside's
@@ -649,15 +655,15 @@ def test_cognitive_is_scb_checks_measure():
     """Every number here was read off `scb-check check -v`, which prints the functions over its
     threshold, so the gate and the published score cannot drift apart."""
     for source, expected in COGNITIVE:
-        (_line, _complexity, cognitive) = complexities(source)["f"]
+        cognitive = complexities(source)["f"].cognitive
         assert cognitive == expected, f"{source!r} should be {expected}, got {cognitive}"
 
 
 def test_an_elif_costs_less_than_an_else_that_opens_with_an_if():
     """The same tree to Python's ast, two different trees to the grammar, so the walk has to
     tell them apart by where the inner `if` starts."""
-    assert complexities(IF_ELIF)["f"][2] == 3
-    assert complexities(IF_ELSE_IF)["f"][2] == 6
+    assert complexities(IF_ELIF)["f"].cognitive == 3
+    assert complexities(IF_ELSE_IF)["f"].cognitive == 6
 
 
 def test_heavy_functions_keeps_only_what_is_over_the_limit(tmp_path, monkeypatch):
@@ -764,3 +770,603 @@ def test_cognitive_matches_the_pinned_scb_check(_label, source, tmp_path, monkey
     report = scb_check_report("app")
     assert report["total_functions"] == len(_scb_check_symbols(ast.parse(source)))
     assert report["total_cog_mass"] == pytest.approx(_local_cognitive_mass(source))
+
+
+# Nesting depth (#82): how many blocks a statement sits inside, at the deepest.
+SEQUENTIAL_IFS = "def f(x):\n" + "".join(f"    if x == {i}:\n        x += 1\n" for i in range(4))
+ELIF_CHAIN = (
+    "def f(x):\n"
+    + "    if x == 0:\n        x = 1\n"
+    + "".join(f"    elif x == {i}:\n        x = {i}\n" for i in range(1, 5))
+    + "    else:\n        x = 9\n"
+)
+WITH_HEAVY = (
+    "def f(a, b, c):\n"
+    "    with a:\n"
+    "        with b:\n"
+    "            with c:\n"
+    "                if a:\n"
+    "                    return 1\n"
+)
+NESTED_COMPREHENSION = "def f(rows):\n    return [[c for c in r if c] for r in rows if r]\n"
+TRY_SHAPES = (
+    "def f(x):\n"
+    "    try:\n"
+    "        x()\n"  # the try body runs on every path: 0
+    "    except ValueError:\n"
+    "        if x:\n"  # the handler is 1, and the body of this if 2
+    "            return 1\n"
+    "    else:\n"
+    "        return 2\n"
+    "    finally:\n"
+    "        x = None\n"
+)
+MATCH_ARMS = (
+    "def f(x):\n"
+    "    match x:\n"
+    "        case 1:\n"
+    "            return 1\n"
+    "        case _:\n"
+    "            for y in x:\n"
+    "                return y\n"
+)
+LOOP_ELSE = (
+    "def f(xs):\n    for x in xs:\n        pass\n    else:\n        while xs:\n            pass\n"
+)
+NESTED_DEF = (
+    "def outer(x):\n"
+    "    if x:\n"
+    "        def inner(y):\n"
+    "            if y:\n"
+    "                if y > 1:\n"
+    "                    return 2\n"
+    "            return 0\n"
+    "        return inner\n"
+    "    return None\n"
+)
+
+NESTING = [
+    ("straight-line code is 0, not blank", "def f(x):\n    return x\n", "f", 0),
+    ("one if is 1", "def f(x):\n    if x:\n        return 1\n", "f", 1),
+    ("five ifs one inside the next are 5", nested_ifs(5), "f", 5),
+    ("four sequential ifs at one level are 1", SEQUENTIAL_IFS, "f", 1),
+    ("an elif chain adds one level, not one per branch", ELIF_CHAIN, "f", 1),
+    ("an else that opens with an if is one deeper", IF_ELSE_IF, "f", 2),
+    ("with scopes a resource and does not accumulate", WITH_HEAVY, "f", 1),
+    ("a nested comprehension adds no level", NESTED_COMPREHENSION, "f", 0),
+    ("try and finally add none, except and else one", TRY_SHAPES, "f", 2),
+    ("a match arm is one level", MATCH_ARMS, "f", 2),
+    ("a loop else sits at the level of the loop body", LOOP_ELSE, "f", 2),
+    ("a nested function does not deepen the one around it", NESTED_DEF, "outer", 1),
+    ("and is measured on its own", NESTED_DEF, "outer.inner", 2),
+]
+
+
+@pytest.mark.parametrize(
+    "_label,source,name,expected", NESTING, ids=[label for label, *_ in NESTING]
+)
+def test_nesting_depth_of_each_construct(_label, source, name, expected):
+    """The mapping docs/structure.md declares. A change to the walk moves one of these numbers,
+    and the test id says which construct."""
+    assert complexities(source)[name].nesting == expected
+
+
+def declare_max_nesting(tmp_path: pathlib.Path, value: int) -> None:
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-nesting = {value}\n")
+
+
+def test_without_max_nesting_a_deeper_function_is_advisory_and_passes(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": nested("buried", 2)})
+    commit({"app/a.py": nested("buried", 3)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 buried: nesting 2 → 3, advisory" in out
+
+
+def test_without_max_nesting_a_new_deep_function_never_fails(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_a_function_that_got_shallower_is_not_reported(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 2)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_new_function_over_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 3)
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 buried: nesting 4, new (max 3)" in out
+
+
+def test_with_max_nesting_a_function_that_crossed_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 3)
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 buried: nesting 3 → 4, over the max of 3" in out
+
+
+def test_with_max_nesting_a_function_already_over_it_that_stayed_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 4) + "def helper():\n    return 1\n"})
+    commit({"app/a.py": nested("buried", 4) + "def helper():\n    return 2\n"})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_function_already_over_it_that_got_shallower_passes(
+    repo, capsys, tmp_path
+):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 4)})
+    commit({"app/a.py": nested("buried", 3)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_function_already_over_it_that_deepened_is_advisory(
+    repo, capsys, tmp_path
+):
+    """Gated the way cognitive is: already over it and deeper does not fail, but it prints."""
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 buried: nesting 3 → 4, advisory" in out
+
+
+@pytest.mark.parametrize("value", ["3", -1, 2.5, True])
+def test_a_max_nesting_that_is_not_a_whole_number_cannot_run(repo, capsys, tmp_path, value):
+    setup, commit = repo
+    toml = {"3": '"3"', -1: "-1", 2.5: "2.5", True: "true"}[value]
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-nesting = {toml}\n")
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 1)})
+    assert main(["--base", "main", "app"]) == 2
+    assert "max-nesting in [tool.structure-check] must be a whole number" in (
+        capsys.readouterr().err
+    )
+
+
+def test_deepest_functions_lists_a_deep_function_under_the_complexity_limit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.py").write_text(
+        nested("deep", 4) + nested("shallow", 1) + "def flat():\n    return 1\n"
+    )
+    assert heavy_functions(["app"], 10) == []
+    deepest = deepest_functions(measured_functions(["app"]))
+    assert [(f.name, f.nesting, f.complexity) for f in deepest] == [
+        ("deep", 4, 5),
+        ("shallow", 1, 2),
+    ]
+
+
+# NPath (#81). Each value is the PMD NpathBaseVisitor case for the Java shape the construct
+# ports, named in the id; docs/structure.md has the same table.
+def body(*lines: str) -> str:
+    return "def f(a, b, c, xs):\n" + "".join(f"    {line}\n" for line in lines)
+
+
+COMBINED = body(
+    "if a and b:",  # if: 1 + 1 (no else) + 1 operator = 3
+    "    x = 1",
+    "for v in xs:",  # foreach: body 2 + 1 = 3
+    "    if v:",
+    "        continue",
+    "try:",  # try: 1 + one catch 1 = 2
+    "    g()",
+    "except ValueError:",
+    "    pass",
+    "return a if c else None",  # return: the conditional's 2 + 0 operators = 2
+)
+
+NPATH = [
+    ("straight-line code: 1", body("x = 1", "g(x)"), 1),
+    ("if without else: then + 1", body("if a:", "    g()"), 2),
+    ("if/else: then + else", body("if a:", "    g()", "else:", "    h()"), 2),
+    ("if a and b: plus one per operator", body("if a and b:", "    g()"), 3),
+    ("if a and b or c: two operators", body("if a and b or c:", "    g()"), 4),
+    (
+        "if/elif/else: Java's else-if",
+        body("if a:", "    g()", "elif b:", "    h()", "else:", "    k()"),
+        3,
+    ),
+    (
+        "nested if: the inner one's paths are the outer's then",
+        body("if a:", "    if b:", "        g()"),
+        3,
+    ),
+    (
+        "eight ifs in a row multiply: 2**8",
+        body(*[f"if a == {i}:\n        g()" for i in range(8)]),
+        256,
+    ),
+    ("while: body + operators + 1", body("while a:", "    g()"), 2),
+    ("while a or b: one operator", body("while a or b:", "    g()"), 3),
+    (
+        "while/else: the else replaces the 1",
+        body("while a:", "    g()", "else:", "    if b:", "        h()"),
+        3,
+    ),
+    ("for: foreach, body + 1", body("for x in xs:", "    g()"), 2),
+    ("for/else: the else replaces the 1", body("for x in xs:", "    g()", "else:", "    h()"), 2),
+    ("try/except: try + catch", body("try:", "    g()", "except ValueError:", "    h()"), 2),
+    (
+        "try with two handlers: try + each catch",
+        body("try:", "    g()", "except ValueError:", "    h()", "except KeyError:", "    k()"),
+        3,
+    ),
+    (
+        "try/finally: try + finally, as PMD sums them",
+        body("try:", "    g()", "finally:", "    h()"),
+        2,
+    ),
+    (
+        "try/except/else: else multiplies the try block",
+        body(
+            "try:", "    g()", "except ValueError:", "    h()", "else:", "    if a:", "        k()"
+        ),
+        3,
+    ),
+    (
+        "match: switch, the arms added",
+        body(
+            "match a:",
+            "    case 1:",
+            "        g()",
+            "    case 2:",
+            "        h()",
+            "    case _:",
+            "        k()",
+        ),
+        3,
+    ),
+    (
+        "match guard: its operators add",
+        body("match a:", "    case 1 if b and c:", "        g()", "    case _:", "        h()"),
+        3,
+    ),
+    ("return without a value: 1", body("return"), 1),
+    ("return a and b: its operators add", body("return a and b"), 2),
+    ("x = a and b outside a condition: 1", body("x = a and b", "return x"), 1),
+    ("conditional expression: then + else", body("x = g() if a else h()"), 2),
+    ("conditional expression with an operator", body("x = g() if a and b else h()"), 3),
+    ("with adds nothing", body("with a:", "    if b:", "        g()"), 2),
+    ("a comprehension and its filters are 1", body("return [x for x in xs if x and a]"), 1),
+    ("a lambda is 1 and not entered", body("k = lambda: g() if a else h()", "return k"), 1),
+    (
+        "a nested function is 1 here",
+        body("def inner():", "    if a:", "        g()", "return inner"),
+        1,
+    ),
+    ("one combined shape: 3 * 3 * 2 * 2", COMBINED, 36),
+]
+
+
+@pytest.mark.parametrize("_label,source,expected", NPATH, ids=[label for label, *_ in NPATH])
+def test_npath_of_each_construct(_label, source, expected):
+    assert complexities(source)["f"].npath == expected
+
+
+def sequential(name: str, ifs: int) -> str:
+    """`ifs` ifs in a row: NPath 2**ifs, complexity ifs + 1, nesting 1."""
+    steps = "".join(f"    if x == {i}:\n        x += 1\n" for i in range(ifs))
+    return f"def {name}(x):\n{steps}    return x\n\n\n"
+
+
+def declare_max_npath(tmp_path: pathlib.Path, value: int) -> None:
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-npath = {value}\n")
+
+
+def test_without_max_npath_no_push_fails_or_prints_on_paths(repo, capsys):
+    """Eight ifs in a row: complexity 9, under the limit, and 256 paths. Undeclared, NPath is
+    not even an advisory line: every branch added in sequence doubles it, so it would print on
+    half of all pushes."""
+    setup, commit = repo
+    setup({"app/a.py": sequential("fan", 2)})
+    commit({"app/a.py": sequential("fan", 8) + branchy("new", 8)})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_equal_paths_at_base_and_head_are_not_reported(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": sequential("fan", 3)})
+    commit({"app/a.py": sequential("fan", 3).replace("x += 1", "x += 2")})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_new_function_over_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 200)
+    setup({"app/a.py": ""})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 fan: npath 256, new (max 200)" in out
+
+
+def test_with_max_npath_a_function_that_crossed_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 200)
+    setup({"app/a.py": sequential("fan", 7)})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 fan: npath 128 → 256, over the max of 200" in out
+
+
+def test_with_max_npath_a_function_already_over_it_that_stayed_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 8)})
+    commit({"app/a.py": sequential("fan", 8).replace("x += 1", "x += 2")})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_function_already_over_it_that_got_simpler_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 8)})
+    commit({"app/a.py": sequential("fan", 7)})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_function_already_over_it_that_grew_is_advisory(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 7)})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 fan: npath 128 → 256, advisory" in out
+
+
+def test_shown_keeps_small_values_exact_and_shortens_huge_ones():
+    """NPath on JewelryX's backend reaches 44 digits, which no float holds."""
+    assert [shown(v) for v in (0, 256, 999_999, 1_000_000, 159_376_896)] == [
+        "0",
+        "256",
+        "999999",
+        "1.0e6",
+        "1.5e8",
+    ]
+    assert shown(11_919_890_921_753_679_142_034_546_691_811_696_233_676_800) == "1.1e43"
+    assert shown(2**2000).endswith("e602")
+
+
+def test_most_paths_lists_a_fan_of_ifs_under_the_complexity_limit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.py").write_text(
+        sequential("fan", 8) + sequential("pair", 1) + "def flat():\n    return 1\n"
+    )
+    assert heavy_functions(["app"], 10) == []
+    ranked = most_paths(measured_functions(["app"]))
+    assert [(f.name, f.npath, f.complexity) for f in ranked] == [("fan", 256, 9), ("pair", 2, 2)]
+
+
+# Exits (#83): each explicit return and raise, plus one when the end of the body is reachable.
+EXITS = [
+    ("a single return is 1, not 2", body("return a"), 1),
+    ("straight-line code runs off the end: 1", body("g()"), 1),
+    ("a raise is an exit", body("raise ValueError(a)"), 1),
+    ("an early return and the end: 2", body("if a:", "    return 1", "g()"), 2),
+    (
+        "if and else both return: 2, the end is unreachable",
+        body("if a:", "    return 1", "else:", "    return 2"),
+        2,
+    ),
+    ("if without else: the end stays reachable", body("if a:", "    return 1"), 2),
+    (
+        "elif chain, every branch returns: 3",
+        body("if a:", "    return 1", "elif b:", "    return 2", "else:", "    raise ValueError"),
+        3,
+    ),
+    (
+        "a lambda's and a nested function's returns are theirs",
+        body("k = lambda: a", "def inner():", "    return b", "return k"),
+        1,
+    ),
+    (
+        "try returns, handler returns: 2",
+        body("try:", "    return g()", "except ValueError:", "    return None"),
+        2,
+    ),
+    (
+        "try returns, handler falls through: 2",
+        body("try:", "    return g()", "except ValueError:", "    pass"),
+        2,
+    ),
+    ("a return in finally always leaves", body("try:", "    g()", "finally:", "    return a"), 1),
+    (
+        "while True without break never runs off the end",
+        body("while True:", "    if a:", "        return 1"),
+        1,
+    ),
+    (
+        "while True with a break reaches what follows it",
+        body("while True:", "    if a:", "        break", "return 2"),
+        1,
+    ),
+    (
+        "a break in an inner loop does not leave the outer one",
+        body("while True:", "    for x in xs:", "        break", "    if a:", "        return 1"),
+        1,
+    ),
+    ("a for loop can run zero times", body("for x in xs:", "    return x"), 2),
+    (
+        "for/else returning, no break: the else always runs",
+        body("for x in xs:", "    g(x)", "else:", "    return a"),
+        1,
+    ),
+    (
+        "for/else returning, with a break: the end is reachable",
+        body("for x in xs:", "    if x:", "        break", "else:", "    return a"),
+        2,
+    ),
+    (
+        "match with a catch-all, every arm returns",
+        body("match a:", "    case 1:", "        return 1", "    case _:", "        return 2"),
+        2,
+    ),
+    (
+        "match without a catch-all runs on past it",
+        body("match a:", "    case 1:", "        return 1", "    case 2:", "        return 2"),
+        3,
+    ),
+    ("a guarded catch-all is not one", body("match a:", "    case x if x:", "        return 1"), 2),
+    ("with: its body's exits", body("with a:", "    return b"), 1),
+    ("a call that never returns is not modeled", body("sys.exit(1)"), 1),
+]
+
+
+@pytest.mark.parametrize("_label,source,expected", EXITS, ids=[label for label, *_ in EXITS])
+def test_exits_of_each_construct(_label, source, expected):
+    assert complexities(source)["f"].exits == expected
+
+
+def test_exits_never_fail_or_print_in_the_hook(repo, capsys):
+    setup, commit = repo
+    many = body(*[f"if a == {i}:\n        return {i}" for i in range(6)], "return -1")
+    setup({"app/a.py": body("return a")})
+    commit({"app/a.py": many})
+    code, out = run(capsys)
+    assert (code, "exits" in out) == (0, False)
+
+
+# The reviewer report (#85).
+def report_of(capsys, *paths: str) -> tuple[int, str]:
+    code = main(["--report", "--base", "main", *paths])
+    return code, capsys.readouterr().out
+
+
+def merge_base_of_main() -> str:
+    done = subprocess.run(
+        ["git", "merge-base", "HEAD", "main"], capture_output=True, text=True, check=True
+    )
+    return done.stdout.strip()[:9]
+
+
+HEADER = (
+    "| Function | Complexity | Cognitive | Nesting | NPath | Exits |\n"
+    "| --- | ---: | ---: | ---: | ---: | ---: |\n"
+)
+
+
+def test_the_report_lists_each_changed_function_worst_first(repo, capsys):
+    setup, commit = repo
+    untouched = "def still():\n    return 0\n\n\n"
+    setup({"app/a.py": untouched + nested("deeper", 1) + branchy("simpler", 3), "app/b.py": ""})
+    commit({"app/a.py": untouched + nested("deeper", 3) + branchy("simpler", 1)})
+    code, out = report_of(capsys)
+    assert code == 0
+    assert out == (
+        f"1 of 2 changed function(s) got more complex since main ({merge_base_of_main()}).\n\n"
+        + HEADER
+        + "| `app/a.py:5` deeper | 2 → 4 | 1 → 6 | 1 → 3 | 2 → 4 | 2 |\n"
+        + "| `app/a.py:12` simpler | 4 → 2 | 3 → 1 | 1 | 8 → 2 | 4 → 2 |\n"
+    )
+
+
+def test_the_report_is_byte_identical_on_a_second_run(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("one", 2) + nested("two", 2) + branchy("three", 2)})
+    first = report_of(capsys)
+    assert first == report_of(capsys)
+
+
+def test_equal_growth_is_ordered_by_path_then_line(repo, capsys):
+    """The documented tiebreak: the same growth on every measure falls back to path, line, name."""
+    setup, commit = repo
+    setup({"app/b.py": "", "app/a.py": ""})
+    commit({"app/b.py": nested("first_in_b", 2), "app/a.py": nested("y", 1) + nested("x", 2)})
+    _, out = report_of(capsys)
+    rows = [line.split("`")[1] for line in out.splitlines() if line.startswith("| `")]
+    assert rows == ["app/a.py:6", "app/b.py:1", "app/a.py:1"]
+
+
+def test_a_branch_that_made_nothing_worse_prints_one_sentence(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": branchy("simpler", 3)})
+    commit({"app/a.py": branchy("simpler", 1)})
+    assert report_of(capsys) == (
+        0,
+        f"No function got more complex since main ({merge_base_of_main()}).\n",
+    )
+
+
+def test_a_branch_with_no_python_changes_prints_the_sentence(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": branchy("f", 3)})
+    commit({"README.md": "docs\n"})
+    code, out = report_of(capsys)
+    assert (code, out.startswith("No function got more complex since main (")) == (0, True)
+
+
+def test_a_function_the_branch_only_deleted_lines_from_is_reported(repo, capsys):
+    """`f` only loses two lines: a `-U0` hunk with no new-side lines. It is still a changed
+    function, so it gets a row beside `g`, the one that got worse."""
+    setup, commit = repo
+    trimmed = "def f(x):\n    y = x\n    if y:\n        return 1\n    return 0\n\n\n"
+    setup({"app/a.py": trimmed + nested("g", 1)})
+    commit({"app/a.py": "def f(x):\n    y = x\n    return 0\n\n\n" + nested("g", 2)})
+    code, out = report_of(capsys)
+    assert code == 0
+    assert "| `app/a.py:6` g | 2 → 3 |" in out
+    assert "| `app/a.py:1` f | 2 → 1 | 1 → 0 | 1 → 0 | 2 → 1 | 2 → 1 |" in out
+
+
+def test_a_function_outside_the_lines_the_branch_touched_is_left_out(repo, capsys, tmp_path):
+    setup, commit = repo
+    setup({"app/a.py": nested("kept", 3) + nested("edited", 1)})
+    commit({"app/a.py": nested("kept", 3) + nested("edited", 2)})
+    _, out = report_of(capsys)
+    assert "edited" in out and "kept" not in out
+
+
+def test_the_report_prints_a_unicode_path_and_a_crlf_file_plainly(repo, capsys, tmp_path):
+    setup, commit = repo
+    setup({"app/keep.py": ""})
+    (tmp_path / "app").mkdir(exist_ok=True)
+    (tmp_path / UNICODE_PATH).write_bytes(nested("café_rule", 2).replace("\n", "\r\n").encode())
+    subprocess.run(["git", "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "crlf"], check=True, capture_output=True)
+    _, out = report_of(capsys)
+    assert f"| `{UNICODE_PATH}:1` café_rule (new) | 3 | 3 | 2 | 3 | 2 |" in out
+    assert "\\3" not in out and "\r" not in out
+
+
+def test_the_report_cannot_be_combined_with_score(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["--report", "--score", "app"])
+    assert stopped.value.code == 2
+
+
+def test_the_report_with_an_unknown_base_cannot_run(repo, capsys):
+    setup, _ = repo
+    setup({"app/a.py": ""})
+    assert main(["--report", "--base", "origin/nowhere"]) == 2

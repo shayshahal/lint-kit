@@ -17,7 +17,7 @@ A finding fails the commit or push.
 | `svelte-check --tsgo` (Svelte projects) | pre-push | svelte-check exits 1 |
 | `pyright` (Python projects) | pre-push | pyright exits 1 |
 | fallow `"error"` rules: dead code the branch introduced | pre-push (script) | `fallow audit` exits 1 |
-| `structure_check.py`: a new / crossed complexity, new duplication, a new import cycle | pre-push | exits 1 |
+| `structure_check.py`: a new / crossed complexity, new duplication, a new import cycle; a new / crossed nesting depth or NPath, each only when its `max-nesting` / `max-npath` is declared | pre-push | exits 1 |
 | `check-quarantine-ledger.mjs`: a malformed, non-regular, undecodable or expired `test-quarantine.json` (when the `vitest` set is installed) | pre-push (script) | exits 1, or 2 when the Git root it needs cannot be resolved |
 | `gitleaks-check.mjs --mode branch` (opt-in `secret-scanning` set) | pre-push (`node tools/security/gitleaks-check.mjs --base <branch>`) | exit 1: an introduced secret; exit 2: the check could not run |
 | policy guard: an unapproved change to an enrolled checker configuration (opt-in) | pre-push (script) | the guard exits 1 |
@@ -44,6 +44,13 @@ The enforced check nevertheless depends on external protections — that protect
 this exact workflow bound as a required check through a ruleset required-workflows entry or an
 equivalent trusted source. A job name alone is not a unique check identity, so enforcement is not
 claimed before those protections are present.
+
+The structure check's limits are not guarded. `max-complexity`, `max-nesting` and `max-npath` live
+in `[tool.structure-check]` of the adopter's `pyproject.toml`, which the policy guard does not
+enroll (TOML adapters are deferred; see [support.md](support.md)). The guard does enroll
+`tools/python/structure_check.py` itself, so the rules cannot change unnoticed, but a branch can
+raise a limit in `pyproject.toml` and no automatic check notices: review a change to that table
+the way you would review a change to the checker.
 
 Blocking code checks normally charge only what the branch introduced. The structure tools compare
 with the merge-base of the branch and its base, and fallow reports an inherited finding as
@@ -72,6 +79,8 @@ Reported, but never fails a hook `init` installs.
 | fallow `"warn"` rules (`unused-exports`, `unused-types`, `duplicate-exports`, `unused-enum-members`, `unused-class-members`) | pre-push | a signal worth reading, with legitimate exceptions |
 | `slop-patterns/no-trivial-wrapper` at `warn` | the repository's own oxlint config | a forwarding function can be required by a framework or mirror an interface; #20 is one such wrapper. `lint-kit check` runs it as an error, on the branch's lines only |
 | `pnpm structure:brief` (`fallow review --brief`) | a script the reviewer runs | a "where to look" brief; it always exits 0 |
+| `structure_check.py` nesting depth: a function the branch made deeper (`…: nesting 2 → 3, advisory`) | pre-push | with no `max-nesting` declared, depth is a number to read, not a limit; with one, a function already over it that got deeper is reported the same way, as cognitive complexity leaves it ungated |
+| `structure_check.py` NPath, with `max-npath` declared: a function already over it whose path count grew | pre-push | gated like nesting. With no `max-npath`, NPath prints nothing in the hook: one more `if` doubles it, so a line per increase would print on half of all pushes |
 
 Because the installed ESLint sets use `error`, a repository that downgrades one rule to `warn`
 gets report-only behavior for it: ESLint exits 0 on warnings. `init` leaves that choice alone.
@@ -82,7 +91,8 @@ Never gates.
 
 | Check | Where | Why |
 | --- | --- | --- |
-| `structure_check.py --score` (scb-check verbosity, erosion, cognitive erosion) | run by hand | a benchmark signal for comparing two runs; it moves for reasons a diff cannot see, so it is deliberately not a pre-push step |
+| `structure_check.py --report --base <branch>` (each changed function's measures, base to head, as markdown) | run by hand, or piped wherever the adopter wants it | a reviewer's view of the branch; it exits 0 whatever the numbers say, and the gate stays the hook |
+| `structure_check.py --score` (scb-check verbosity, erosion, cognitive erosion; per-function nesting, NPath and exits) | run by hand | a benchmark signal for comparing two runs; it moves for reasons a diff cannot see, so it is deliberately not a pre-push step |
 
 ## False-positive limits
 
