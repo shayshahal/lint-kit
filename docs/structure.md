@@ -113,6 +113,10 @@ the branch changed no `.py` file in them.
   3 and 5 for the cognitive half at every threshold from 10 to 20 — so what it catches is the
   branch that introduces a deeply nested function, not the number picked. A function that was
   already over the cognitive limit can still be deepened; a new one cannot start over it.
+- **Nesting depth**, as its own number: how many blocks a function's deepest statement sits
+  inside. Cognitive complexity already charges for depth, but never says what the depth is, and
+  a function can sit four blocks deep while staying under both complexity limits. It never fails
+  a push unless the project declares `max-nesting`; see [Nesting depth](#nesting-depth).
 - **Duplication** with [jscpd](https://github.com/kucherenko/jscpd), over the folders as they are
   and as they were at base. A clone fails when it wasn't at base **and** most of one of its copies
   is code the branch added. Moving duplicated code to another file passes. So does an
@@ -133,17 +137,76 @@ the branch changed no `.py` file in them.
   `init`'s `.fallowrc.json` gates by default. Worth knowing: the base pass is skipped when the
   branch's own tree has no cycle, so the usual cost is about 0.4s for 251 modules.
 
+### Nesting depth
+
+A block is a body that runs on some paths and not others. Each one is a level, the way BAML's
+`codequality` counts nesting:
+
+| Construct | Adds a level |
+| --- | --- |
+| `if` body, and each `elif` and `else` body | yes, all at the same level: an `elif` chain is one level, not one per branch |
+| `else:` whose body opens with an `if` | the `else` is one level and its `if` another, because that is how it is indented |
+| `for` / `async for` / `while` body, and the loop's `else` | yes, both at the same level |
+| `except` / `except*` body, and a `try`'s `else` | yes |
+| `try` body and `finally` | no: they run on every path |
+| `match` arm (`case`) | yes |
+| `with` / `async with` | no: it scopes a resource and branches nowhere |
+| comprehension, conditional expression, lambda | no: an expression holds no statements |
+| nested `def` or `class` | no: a nested function is measured on its own, and does not deepen the function around it |
+
+Straight-line code is 0, and one `if` is 1. Unlike cyclomatic and cognitive complexity, which
+count a nested function into the one around it the way ruff's C901 does, depth does not: the
+nested function is reported with its own depth, so the same blocks are not reported twice.
+
+With no `max-nesting` declared, nesting never fails. A function the branch made deeper is
+printed as an advisory line, and the push still passes:
+
+```
+app/services/order_service.py:4448 OrderService._refund_placement_payment: nesting 2 → 3, advisory
+structure-check: 1 changed .py file(s), no new complexity, duplication or import cycles; 1 advisory line(s) above, which never fail
+```
+
+A new function is not reported, since it has no depth at base to grow from. Declaring
+`max-nesting` gates depth the way cognitive complexity is gated: a new function over it, or one
+that crossed it, fails; a function already over it that stayed the same or got shallower passes,
+and one already over it that got deeper is printed as advisory. A value that is not a whole
+number stops the check with exit 2 rather than being ignored.
+
+The ceiling is the project's to pick. Over the last 23 merges that touched JewelryX's backend (22
+of them changed a function in `app`, at `97af21eb5`):
+
+| `max-nesting` | functions already over it (of 3,297) | merges it would have failed |
+| ---: | ---: | ---: |
+| 3 | 23 | 0 |
+| 4 | 6 | 0 |
+| 5 | 2 | 0 |
+
+With no ceiling, 3 of those merges would have printed an advisory line, 4 lines in all. On
+this repository's own `tools/python` (96 functions, 8 merges), 3 would have failed 2 merges and
+4 would have failed 1. `python/replay_structure.py` reproduces both tables from a clone.
+
 ### The scores, reported and never gated
 
 ```
 structure-check: scb-check scb-check==0.2.0 (report only, never fails a push)
-app: verbosity 0.0140, erosion 0.6916, cognitive erosion 0.8647
-  verbosity: 17 of 1215 SLOC flagged (clone 14, ast-grep 3, structural 0)
-  erosion:   1914 of 2767 mass in 13 of 67 functions over complexity 10 (mass = cc x sqrt(sloc))
-  cognitive: 3677 of 4252 mass in 19 of 67 functions
+app: verbosity 0.0413, erosion 0.5962, cognitive erosion 0.7420
+  verbosity: 3171 of 76696 SLOC flagged (clone 2905, ast-grep 266, structural 60)
+  erosion:   50931 of 85432 mass in 255 of 3294 functions over complexity 10 (mass = cc x sqrt(sloc))
+  cognitive: 68569 of 92415 mass in 285 of 3294 functions
     heaviest over complexity 10 by mass, mccabe (nested functions named as their own):
-    app/services/order_service.py:3581 trial_grade  complexity 37, 112 sloc
-    app/services/checkout_service.py:886 _call  complexity 16, 74 sloc
+    app/api/v1/endpoints/catalog_products.py:1106 browse_products  complexity 50, nesting 7, 910 sloc
+    app/api/v1/endpoints/admin_products.py:127 admin_list_products  complexity 45, nesting 3, 413 sloc
+    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  complexity 62, nesting 2, 205 sloc
+    app/repositories/product_repository.py:3522 ProductRepository.search_with_facets  complexity 30, nesting 2, 204 sloc
+    app/repositories/product_repository.py:945 ProductRepository.list_inventory  complexity 22, nesting 3, 343 sloc
+    ... and 80 more over 10
+    deepest nesting, any complexity:
+    app/api/v1/endpoints/catalog_products.py:1106 browse_products  nesting 7, complexity 50
+    app/services/variant_utils.py:452 resolve_variants_for_catalog  nesting 6, complexity 10
+    app/api/v1/endpoints/admin_products.py:681 get_stock_summaries  nesting 5, complexity 7
+    app/api/v1/endpoints/auth.py:298 logout  nesting 5, complexity 6
+    app/services/notification_service.py:1008 NotificationService.seed_templates  nesting 5, complexity 17
+    ... and 1749 more with nesting
 ```
 
 `python tools/python/structure_check.py --score app` runs
@@ -166,10 +229,12 @@ scb-check's dependencies. It is the Python counterpart of `pnpm structure:brief`
 same reason — a repo-wide ratio moves for things a diff cannot see, so it is something to
 compare two runs with, not something to fail one on.
 
-The list underneath the numbers is the part that earns its place. The `--base` check only ever
+The lists underneath the numbers are the part that earns its place. The `--base` check only ever
 walks the files a branch changed, so it can never name a function that was already heavy — the
 inherited complexity is permanently outside what a dampener may say anything about. This is the
 only place in the set that names it, and it is the same measure the gate uses, so the two agree.
+The second list ranks by depth alone, so a deeply nested function shows even when it is under
+the complexity limit: `logout` above sits five blocks deep at complexity 6.
 
 Two things to know about reconciling the list with the line above it:
 
@@ -177,8 +242,8 @@ Two things to know about reconciling the list with the line above it:
   `assert` statements as branches, and mccabe counts neither, so a function dense in `and`,
   `or` or `assert` scores far higher there. Eleven `and`s in one expression is complexity 1 to
   mccabe and 12 to scb-check; eleven `assert`s the same. That — and not how functions are
-  partitioned — is why the line above counts 179 functions over the threshold on JewelryX's
-  backend where this list has 81. What is listed here is the set the gate compares against,
+  partitioned — is why the line above counts 255 functions over the threshold on JewelryX's
+  backend where this list has 85. What is listed here is the set the gate compares against,
   which is the point of it.
 - The thresholds can differ. The gate's limit is `max-complexity` from `[tool.structure-check]`
   (default 10, and the list uses it too), while scb-check hardcodes 10. Set `max-complexity` to
@@ -198,6 +263,7 @@ repository root, then on PATH.
 ```toml
 [tool.structure-check]
 max-complexity = 10
+max-nesting = 4  # optional; without it nesting never fails a push
 ```
 
 ## Time

@@ -4,6 +4,16 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+- **Nesting depth in the Python structure check** (#82). `structure_check.py` measures how many
+  blocks each function's deepest statement sits inside, and prints an advisory line when a branch
+  makes a function deeper. It fails a push only when the project declares `max-nesting` in
+  `[tool.structure-check]`, and then the way cognitive complexity does: a new function over it,
+  or one that crossed it. `--score` adds the depth to each heavy function and lists the deepest
+  functions at any complexity. The mapping is in
+  [docs/structure.md](docs/structure.md#nesting-depth).
+
 ## 0.6.1
 
 Fixes from running `lint-kit check --full` on JewelryX's dev branch, where each made the branch
