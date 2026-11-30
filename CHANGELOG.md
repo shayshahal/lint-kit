@@ -4,6 +4,16 @@ What each release changed, newest first. The section is named after the version 
 `package.json`; the Release workflow tags `v<version>` and publishes that section as the release
 notes, and `test/version.test.js` fails until the two agree.
 
+## Unreleased
+
+- **[docs/contributing.md](docs/contributing.md)** (#76): how to add a rule, from the README's
+  Develop section.
+- **Svelte Doctor, evaluated and not integrated** (#73, with the no-go for #74 and #75):
+  [docs/svelte-doctor.md](docs/svelte-doctor.md). Its unnecessary-`$derived` rule was wrong on
+  all 137 findings in JewelryX's apps, and its suggested fix freezes a prop. lint-kit already
+  fails that fix through the Svelte compiler, and `test/svelte-doctor-controls.test.js` keeps it
+  that way.
+
 ## 0.6.1
 
 Fixes from running `lint-kit check --full` on JewelryX's dev branch, where each made the branch

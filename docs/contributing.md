@@ -121,3 +121,6 @@ Svelte's reactivity is where a plausible rule most often turns out wrong, so a S
 - **Compiling is not behavior.** For a rule about reactivity or lifecycle, a test that mounts the
   component, changes a prop and checks the result is the proof that its counterexamples really
   work. The Svelte compiler accepting the code is not.
+
+[svelte-doctor.md](svelte-doctor.md) shows what happens without these: Svelte Doctor reports
+both shapes as mistakes, and its suggested fix for the first one freezes the prop's first value.
