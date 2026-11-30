@@ -17,7 +17,7 @@ A finding fails the commit or push.
 | `svelte-check --tsgo` (Svelte projects) | pre-push | svelte-check exits 1 |
 | `pyright` (Python projects) | pre-push | pyright exits 1 |
 | fallow `"error"` rules: dead code the branch introduced | pre-push (script) | `fallow audit` exits 1 |
-| `structure_check.py`: a new / crossed complexity, new duplication, a new import cycle | pre-push | exits 1 |
+| `structure_check.py`: a new / crossed complexity, new duplication, a new import cycle; a new / crossed nesting depth only when `max-nesting` is declared | pre-push | exits 1 |
 | `check-quarantine-ledger.mjs`: a malformed, non-regular, undecodable or expired `test-quarantine.json` (when the `vitest` set is installed) | pre-push (script) | exits 1, or 2 when the Git root it needs cannot be resolved |
 | `gitleaks-check.mjs --mode branch` (opt-in `secret-scanning` set) | pre-push (`node tools/security/gitleaks-check.mjs --base <branch>`) | exit 1: an introduced secret; exit 2: the check could not run |
 | policy guard: an unapproved change to an enrolled checker configuration (opt-in) | pre-push (script) | the guard exits 1 |
@@ -72,6 +72,7 @@ Reported, but never fails a hook `init` installs.
 | fallow `"warn"` rules (`unused-exports`, `unused-types`, `duplicate-exports`, `unused-enum-members`, `unused-class-members`) | pre-push | a signal worth reading, with legitimate exceptions |
 | `slop-patterns/no-trivial-wrapper` at `warn` | the repository's own oxlint config | a forwarding function can be required by a framework or mirror an interface; #20 is one such wrapper. `lint-kit check` runs it as an error, on the branch's lines only |
 | `pnpm structure:brief` (`fallow review --brief`) | a script the reviewer runs | a "where to look" brief; it always exits 0 |
+| `structure_check.py` nesting depth: a function the branch made deeper (`…: nesting 2 → 3, advisory`) | pre-push | with no `max-nesting` declared, depth is a number to read, not a limit; with one, a function already over it that got deeper is reported the same way, as cognitive complexity leaves it ungated |
 
 Because the installed ESLint sets use `error`, a repository that downgrades one rule to `warn`
 gets report-only behavior for it: ESLint exits 0 on warnings. `init` leaves that choice alone.

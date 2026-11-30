@@ -17,6 +17,8 @@ branch introduced, never on what was already there:
   it. Gated on new functions and ones that crossed the limit only, never on the one already
   over it that grew: a codebase can hold far more functions over the cognitive limit than over
   the cyclomatic one, so holding all of them still is a much bigger ask;
+- nesting depth, the same way as cognitive, but only when `max-nesting` is declared. Without
+  it, a function the branch made deeper is an advisory line that never fails;
 - duplication (jscpd, on the paths as they are and as they were at base): a clone that is not
   at base, and most of one of its copies is code the branch added. jscpd's own "new" alone
   would also count an old clone that grew by a token at its edge, as appending a function
@@ -35,8 +37,9 @@ reasons a diff cannot see, so it is there to compare two runs, not to gate one. 
 pre-push step: the first uvx run downloads scb-check's dependencies.
 
 The paths (default: the current folder) limit all of them. The limit is `max-complexity` in
-[tool.structure-check] of ./pyproject.toml, 10 without one. Exits 0 when nothing new is
-worse (and when no .py file changed), 1 when something is, 2 when it cannot run.
+[tool.structure-check] of ./pyproject.toml, 10 without one; `max-nesting` there is optional.
+Exits 0 when nothing new is worse (and when no .py file changed), 1 when something is, 2 when it
+cannot run.
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ import tarfile
 import tempfile
 import tokenize
 import tomllib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import mccabe
@@ -75,8 +79,11 @@ class StructureError(Exception):
 
 @dataclass(frozen=True)
 class Regression:
+    """A finding. An advisory one is printed and never fails the push."""
+
     where: str
     message: str
+    advisory: bool = False
 
     def __str__(self) -> str:
         return f"{self.where} {self.message}"
@@ -137,20 +144,28 @@ def changed_python(merge_base: str, paths: list[str]) -> list[tuple[str | None, 
     form does not end in `.py`: the file is skipped as if it were not Python at all.
     """
     out = git("diff", "--name-status", "-M", "--relative", "-z", merge_base, "--", *paths)
-    files = []
-    fields = out.split("\0")
-    i = 0
-    while i < len(fields) and fields[i]:
-        status = fields[i]
-        if status[0] in "RC":
-            old, new = fields[i + 1], fields[i + 2]
-            i += 3
-        else:
-            old = new = fields[i + 1]
-            i += 2
-        if new.endswith(".py") and status[0] in "AMR":
-            files.append((None if status[0] == "A" else old, new))
-    return files
+    return python_in_name_status(out)
+
+
+def python_in_name_status(out: str) -> list[tuple[str | None, str]]:
+    """(path at base or None, path now) for each .py file added, changed or renamed in the
+    output of `git diff --name-status -M -z`."""
+    return [
+        (None if status == "A" else old, new)
+        for status, old, new in name_status_entries(out)
+        if new.endswith(".py") and status in "AMR"
+    ]
+
+
+def name_status_entries(out: str) -> Iterator[tuple[str, str, str]]:
+    """(status letter, old path, new path) per entry: a rename or copy has two paths after its
+    status, every other entry one, which is then both."""
+    fields = iter(out.split("\0"))
+    for status in fields:
+        if not status:
+            return
+        old = next(fields)
+        yield status[0], old, next(fields) if status[0] in "RC" else old
 
 
 def added_lines(merge_base: str, paths: list[str]) -> dict[str, set[int]]:
@@ -190,22 +205,29 @@ def _statements_cognitive(statements: list[ast.stmt], nesting: int) -> int:
     return sum(cognitive_of_node(s, nesting) for s in statements)
 
 
+def elif_of(chain: ast.If, branch: list[ast.stmt]) -> ast.If | None:
+    """The `elif` that `branch`, the `orelse` of an `if` chain that started at `chain`, is, or
+    None when it is an `else`.
+
+    Python's ast nests `elif` and `else` in `orelse`; the grammar has them as clauses of the
+    same `if_statement`. An `elif` is told from an `else:` that happens to open with an `if` by
+    where that `if` starts: an `elif` lines up with the `if` it continues, and the body of an
+    `else` is indented past it."""
+    head = branch[0]
+    if len(branch) == 1 and isinstance(head, ast.If) and head.col_offset == chain.col_offset:
+        return head
+    return None
+
+
 def _if_cognitive(node: ast.If, nesting: int) -> int:
-    """Python's ast nests `elif` and `else` in `orelse`; the grammar has them as clauses of the
-    same `if_statement`, so the chain is walked here rather than recursed into. An `elif` is
-    told from an `else:` that happens to open with an `if` by where that `if` starts: an `elif`
-    lines up with the `if` it continues, and the body of an `else` is indented past it."""
+    """The `elif`/`else` chain is walked here rather than recursed into: see `elif_of`."""
     total = 1 + nesting
     total += cognitive_of_node(node.test, nesting + 1)
     total += _statements_cognitive(node.body, nesting + 1)
     branch = node.orelse
     while branch:
-        head = branch[0]
-        is_elif = (
-            len(branch) == 1 and isinstance(head, ast.If) and head.col_offset == node.col_offset
-        )
         total += 1 + (nesting + 1)
-        if is_elif:
+        if head := elif_of(node, branch):
             total += cognitive_of_node(head.test, nesting + 2)
             total += _statements_cognitive(head.body, nesting + 2)
             branch = head.orelse
@@ -272,9 +294,82 @@ def cognitive_of(node: ast.AST) -> int:
     return cognitive_of_node(node, 0)
 
 
-def complexities(source: str) -> dict[str, tuple[int, int, int]]:
-    """Function (Class.method, outer.inner) -> (line, complexity, cognitive), for every function
-    in the source, a nested one included. Unparseable source has none.
+# Nesting depth: how many blocks a statement sits inside, at the deepest. A block is a body that
+# runs only on some paths: `if`/`elif`/`else`, a loop's body and its `else`, an `except`, a
+# `try`'s `else`, a `match` arm. `elif` and `else` sit at the level of the `if` they continue,
+# as BAML's `else if` / `else` do. The `try` body and `finally` run on every path and `with` only
+# scopes a resource, so none of them adds a level. Expressions hold no statements, so a
+# comprehension, a conditional expression or a lambda adds none either. A nested function or
+# class is measured on its own and does not deepen the function around it.
+NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _deepest(statements: list[ast.stmt], depth: int) -> int:
+    return max((_nesting_of_statement(s, depth) for s in statements), default=depth)
+
+
+def _if_nesting(node: ast.If, depth: int) -> int:
+    """Every body of an `if`/`elif`/`else` chain sits one deeper than the `if`: see `elif_of`."""
+    deepest = _deepest(node.body, depth + 1)
+    branch = node.orelse
+    while branch:
+        head = elif_of(node, branch)
+        deepest = max(deepest, _deepest(head.body if head else branch, depth + 1))
+        branch = head.orelse if head else []
+    return deepest
+
+
+def _nesting_of_statement(node: ast.stmt, depth: int) -> int:
+    """The deepest block under `node`, which itself sits `depth` blocks deep."""
+    if isinstance(node, NESTED_SCOPES):
+        return depth
+    if isinstance(node, ast.If):
+        return _if_nesting(node, depth)
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        return max(_deepest(node.body, depth + 1), _deepest(node.orelse, depth + 1))
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        return max(
+            _deepest(node.body, depth),
+            *(_deepest(handler.body, depth + 1) for handler in node.handlers),
+            _deepest(node.orelse, depth + 1),
+            _deepest(node.finalbody, depth),
+        )
+    if isinstance(node, ast.Match):
+        return max((_deepest(case.body, depth + 1) for case in node.cases), default=depth)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return _deepest(node.body, depth)
+    return depth
+
+
+def nesting_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """One function's nesting depth: 0 for straight-line code, 1 for a body with an `if` in it."""
+    return _deepest(function.body, 0)
+
+
+@dataclass(frozen=True)
+class Measures:
+    """What the walk measures for one function."""
+
+    line: int
+    end_line: int
+    complexity: int
+    cognitive: int
+    nesting: int
+
+
+def measures_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Measures:
+    return Measures(
+        line=function.lineno,
+        end_line=function.end_lineno or function.lineno,
+        complexity=complexity_of(function),
+        cognitive=cognitive_of(function),
+        nesting=nesting_of(function),
+    )
+
+
+def complexities(source: str) -> dict[str, Measures]:
+    """Function (Class.method, outer.inner) -> its measures, for every function in the source, a
+    nested one included. Unparseable source has none.
 
     mccabe graphs a module, and folds a nested function's decisions into the function that
     encloses it the way it treats a closure, so a nested function is never a key of its own and
@@ -284,19 +379,21 @@ def complexities(source: str) -> dict[str, tuple[int, int, int]]:
     than for the detection, since folding is additive and a nested function over the limit
     always puts its enclosing function over the limit too.
 
-    The cognitive number is scb-check's, so the gate and the score agree on it.
+    The cognitive number is scb-check's, so the gate and the score agree on it. Nesting is the
+    one measure a nested function does not count into the function around it: see
+    `NESTED_SCOPES`.
     """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return {}
-    found: dict[str, tuple[int, int, int]] = {}
+    found: dict[str, Measures] = {}
 
     def walk(node: ast.AST, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 name = f"{prefix}{child.name}"
-                found[name] = (child.lineno, complexity_of(child), cognitive_of(child))
+                found[name] = measures_of(child)
                 walk(child, f"{name}.")
             elif isinstance(child, ast.ClassDef):
                 walk(child, f"{prefix}{child.name}.")
@@ -335,8 +432,35 @@ def measure_regressions(
     return []
 
 
+# The measures that only gate when a project declares a maximum for them, under this key in
+# [tool.structure-check]. Undeclared, a function that got worse on one is an advisory line.
+OPTIONAL_MAXIMA = {"nesting": "max-nesting"}
+
+
+def advisory_or_gated(
+    where: str, measure: str, was: int | None, now: int, limit: int | None
+) -> list[Regression]:
+    """An optional measure of one function. With a declared maximum it is gated the way the
+    cognitive measure is: a new function over it or one that crossed it fails. Whatever else got
+    worse — no maximum declared, still under it, or already over it — is printed as advisory,
+    and a new function with no maximum to cross is not reported at all."""
+    gated = (
+        measure_regressions(where, measure, was, now, limit, already_over_grew=False)
+        if limit is not None
+        else []
+    )
+    if gated:
+        return gated
+    if was is None or now <= was:
+        return []
+    return [Regression(where, f"{measure} {was} → {now}, advisory", advisory=True)]
+
+
 def complexity_regressions(
-    merge_base: str, files: list[tuple[str | None, str]], limit: int
+    merge_base: str,
+    files: list[tuple[str | None, str]],
+    limit: int,
+    optional_limits: dict[str, int | None],
 ) -> list[Regression]:
     """Both complexities, because they catch different functions: cognitive charges for nesting
     rather than counting branches, so one can cross its limit while the other stays under.
@@ -352,17 +476,26 @@ def complexity_regressions(
     for old_path, path in files:
         before = complexities(git("show", f"{merge_base}:./{old_path}")) if old_path else {}
         after = complexities(pathlib.Path(path).read_text(encoding="utf-8"))
-        for name, (line, now, cognitive) in after.items():
+        for name, now in after.items():
             was = before.get(name)
-            where = f"{path}:{line} {name}:"
-            found += measure_regressions(where, "complexity", was[1] if was else None, now, limit)
+            where = f"{path}:{now.line} {name}:"
+            found += measure_regressions(
+                where, "complexity", was.complexity if was else None, now.complexity, limit
+            )
             found += measure_regressions(
                 where,
                 "cognitive complexity",
-                was[2] if was else None,
-                cognitive,
+                was.cognitive if was else None,
+                now.cognitive,
                 limit,
                 already_over_grew=False,
+            )
+            found += advisory_or_gated(
+                where,
+                "nesting",
+                was.nesting if was else None,
+                now.nesting,
+                optional_limits["nesting"],
             )
     return found
 
@@ -629,14 +762,15 @@ def cycle_regressions(merge_base: str, paths: list[str]) -> list[Regression]:
 
 
 @dataclass(frozen=True)
-class Heavy:
-    """A function over the complexity limit, and how much of the score's mass it carries."""
+class MeasuredFunction:
+    """A function, its measures, and how much of the score's mass it carries."""
 
     path: str
     line: int
     name: str
     complexity: int
     sloc: int
+    nesting: int
 
     @property
     def mass(self) -> float:
@@ -697,7 +831,41 @@ def function_sloc(code_lines: frozenset[int], start: int, end: int) -> int:
     return sum(1 for line in code_lines if start <= line <= end)
 
 
-def heavy_functions(paths: list[str], limit: int) -> list[Heavy]:
+def measured_functions(paths: list[str]) -> list[MeasuredFunction]:
+    """Every function under the paths, named the way the --base check names it, with its
+    measures and SLOC. A file that does not parse or tokenize has none."""
+    root = pathlib.Path.cwd()
+    found: list[MeasuredFunction] = []
+    for rel in python_files(root, paths).values():
+        source = (root / rel).read_text(encoding="utf-8")
+        try:
+            code = sloc_lines(source)
+        except (SyntaxError, ValueError, tokenize.TokenError):
+            continue
+        for name, measures in complexities(source).items():
+            found.append(
+                MeasuredFunction(
+                    rel,
+                    measures.line,
+                    name,
+                    measures.complexity,
+                    function_sloc(code, measures.line, measures.end_line),
+                    measures.nesting,
+                )
+            )
+    return found
+
+
+def deepest_functions(functions: list[MeasuredFunction]) -> list[MeasuredFunction]:
+    """The functions with any nesting, deepest first. Unlike the heavy list this does not stop at
+    the complexity limit: a function can sit five blocks deep and stay under both complexity
+    limits, and this is where it shows."""
+    deep = [function for function in functions if function.nesting > 0]
+    deep.sort(key=lambda function: (-function.nesting, function.path, function.line))
+    return deep
+
+
+def heavy_functions(paths: list[str], limit: int) -> list[MeasuredFunction]:
     """The functions over `limit`, heaviest first, by `complexity * sqrt(sloc)` — the weighting
     scb-check's erosion uses to decide which functions carry the codebase's mass.
 
@@ -707,27 +875,13 @@ def heavy_functions(paths: list[str], limit: int) -> list[Heavy]:
     its own list of what exceeds the threshold is the longer one. What is listed here is the
     set the gate compares against.
     """
-    root = pathlib.Path.cwd()
-    found: list[Heavy] = []
-    for rel in python_files(root, paths).values():
-        source = (root / rel).read_text(encoding="utf-8")
-        try:
-            tree = ast.parse(source)
-            code = sloc_lines(source)
-        except (SyntaxError, ValueError, tokenize.TokenError):
-            continue
-        spans = {
-            node.lineno: (node.name, node.end_lineno or node.lineno)
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        for line, complexity, _cognitive in complexities(source).values():
-            if complexity <= limit or line not in spans:
-                continue
-            name, end = spans[line]
-            found.append(Heavy(rel, line, name, complexity, function_sloc(code, line, end)))
-    found.sort(key=lambda heavy: (-heavy.mass, heavy.path, heavy.line))
-    return found
+    return heavy_among(measured_functions(paths), limit)
+
+
+def heavy_among(functions: list[MeasuredFunction], limit: int) -> list[MeasuredFunction]:
+    heavy = [function for function in functions if function.complexity > limit]
+    heavy.sort(key=lambda function: (-function.mass, function.path, function.line))
+    return heavy
 
 
 def scb_check_report(path: str) -> dict:
@@ -801,28 +955,64 @@ def score(paths: list[str]) -> int:
             print(line)
         # The dampener only ever looks at the files a branch changed, so it can never name a
         # function that was already heavy. This is the only place that can.
-        heavy = heavy_functions([path], limit)
-        if heavy:
-            print(
-                f"    heaviest over complexity {limit} by mass, mccabe (nested functions named "
-                "as their own):"
-            )
-        for function in heavy[:HEAVY_SHOWN]:
-            print(
-                f"    {function.path}:{function.line} {function.name}"
-                f"  complexity {function.complexity}, {function.sloc} sloc"
-            )
-        if len(heavy) > HEAVY_SHOWN:
-            print(f"    ... and {len(heavy) - HEAVY_SHOWN} more over {limit}")
+        functions = measured_functions([path])
+        print_ranked(
+            f"heaviest over complexity {limit} by mass, mccabe (nested functions named as their "
+            "own):",
+            heavy_among(functions, limit),
+            lambda f: f"complexity {f.complexity}, nesting {f.nesting}, {f.sloc} sloc",
+            f"more over {limit}",
+        )
+        print_ranked(
+            "deepest nesting, any complexity:",
+            deepest_functions(functions),
+            lambda f: f"nesting {f.nesting}, complexity {f.complexity}",
+            "more with nesting",
+        )
     return 0
 
 
-def max_complexity() -> int:
+def print_ranked(
+    title: str,
+    functions: list[MeasuredFunction],
+    describe: Callable[[MeasuredFunction], str],
+    rest: str,
+) -> None:
+    """The first HEAVY_SHOWN functions of a ranked list under `title`, then how many more."""
+    if functions:
+        print(f"    {title}")
+    for function in functions[:HEAVY_SHOWN]:
+        print(f"    {function.path}:{function.line} {function.name}  {describe(function)}")
+    if len(functions) > HEAVY_SHOWN:
+        print(f"    ... and {len(functions) - HEAVY_SHOWN} {rest}")
+
+
+def settings() -> dict:
+    """[tool.structure-check] of ./pyproject.toml, empty without one."""
     pyproject = pathlib.Path("pyproject.toml")
     if not pyproject.exists():
-        return DEFAULT_MAX_COMPLEXITY
+        return {}
     table = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("tool", {})
-    return table.get("structure-check", {}).get("max-complexity", DEFAULT_MAX_COMPLEXITY)
+    return table.get("structure-check", {})
+
+
+def max_complexity() -> int:
+    return settings().get("max-complexity", DEFAULT_MAX_COMPLEXITY)
+
+
+def optional_maxima() -> dict[str, int | None]:
+    """Measure -> its declared maximum, None where the project declared none. A value that is
+    not a whole number cannot be gated on, so the check refuses to run rather than ignore it."""
+    table = settings()
+    found: dict[str, int | None] = {}
+    for measure, key in OPTIONAL_MAXIMA.items():
+        value = table.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise StructureError(
+                f"{key} in [tool.structure-check] must be a whole number, not {value!r}"
+            )
+        found[measure] = value
+    return found
 
 
 def check(base: str, paths: list[str]) -> int:
@@ -831,10 +1021,12 @@ def check(base: str, paths: list[str]) -> int:
     if not files:
         print(f"structure-check: no Python changes since {base}, skipped")
         return 0
-    found = complexity_regressions(merge_base, files, max_complexity())
+    measured = complexity_regressions(merge_base, files, max_complexity(), optional_maxima())
+    found = [regression for regression in measured if not regression.advisory]
+    advisory = [regression for regression in measured if regression.advisory]
     found += duplication_regressions(merge_base, paths)
     found += cycle_regressions(merge_base, paths)
-    for regression in found:
+    for regression in [*found, *advisory]:
         print(regression)
     if found:
         print(
@@ -844,9 +1036,10 @@ def check(base: str, paths: list[str]) -> int:
             "does not count."
         )
         return 1
+    notes = f"; {len(advisory)} advisory line(s) above, which never fail" if advisory else ""
     print(
         f"structure-check: {len(files)} changed .py file(s), "
-        "no new complexity, duplication or import cycles"
+        f"no new complexity, duplication or import cycles{notes}"
     )
     return 0
 

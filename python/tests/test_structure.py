@@ -14,10 +14,12 @@ import pytest
 from structure_check import (
     cognitive_of,
     complexities,
+    deepest_functions,
     function_sloc,
     heavy_functions,
     imports_of,
     main,
+    measured_functions,
     scb_check_report,
     score_lines,
     sloc_lines,
@@ -185,7 +187,9 @@ def test_deepening_nesting_that_was_already_over_the_cognitive_limit_passes(repo
     commit({"app/a.py": nested("buried", 6)})
     assert run(capsys) == (
         0,
-        "structure-check: 1 changed .py file(s), no new complexity, duplication or import cycles\n",
+        "app/a.py:1 buried: nesting 5 → 6, advisory\n"
+        "structure-check: 1 changed .py file(s), no new complexity, duplication or import cycles"
+        "; 1 advisory line(s) above, which never fail\n",
     )
 
 
@@ -505,7 +509,7 @@ def test_a_nested_function_is_named_on_its_own():
     """mccabe folds `inner` into `outer`; ruff's C901 reports both, and so does this. The
     numbers are C901's: `outer` 5, `inner` 3, `method` 3, `inside` 2. The third value is the
     cognitive complexity, and a nested function's branches count into the one enclosing it."""
-    found = complexities(NESTED)
+    found = {name: (m.line, m.complexity, m.cognitive) for name, m in complexities(NESTED).items()}
     assert found["outer"] == (1, 5, 3)  # its own `if`, plus inner's two
     assert found["outer.inner"] == (5, 3, 2)
     assert found["Holder.method"] == (16, 3, 1)  # no `if` of its own, only inside's
@@ -649,15 +653,15 @@ def test_cognitive_is_scb_checks_measure():
     """Every number here was read off `scb-check check -v`, which prints the functions over its
     threshold, so the gate and the published score cannot drift apart."""
     for source, expected in COGNITIVE:
-        (_line, _complexity, cognitive) = complexities(source)["f"]
+        cognitive = complexities(source)["f"].cognitive
         assert cognitive == expected, f"{source!r} should be {expected}, got {cognitive}"
 
 
 def test_an_elif_costs_less_than_an_else_that_opens_with_an_if():
     """The same tree to Python's ast, two different trees to the grammar, so the walk has to
     tell them apart by where the inner `if` starts."""
-    assert complexities(IF_ELIF)["f"][2] == 3
-    assert complexities(IF_ELSE_IF)["f"][2] == 6
+    assert complexities(IF_ELIF)["f"].cognitive == 3
+    assert complexities(IF_ELSE_IF)["f"].cognitive == 6
 
 
 def test_heavy_functions_keeps_only_what_is_over_the_limit(tmp_path, monkeypatch):
@@ -764,3 +768,191 @@ def test_cognitive_matches_the_pinned_scb_check(_label, source, tmp_path, monkey
     report = scb_check_report("app")
     assert report["total_functions"] == len(_scb_check_symbols(ast.parse(source)))
     assert report["total_cog_mass"] == pytest.approx(_local_cognitive_mass(source))
+
+
+# Nesting depth (#82): how many blocks a statement sits inside, at the deepest.
+SEQUENTIAL_IFS = "def f(x):\n" + "".join(f"    if x == {i}:\n        x += 1\n" for i in range(4))
+ELIF_CHAIN = (
+    "def f(x):\n"
+    + "    if x == 0:\n        x = 1\n"
+    + "".join(f"    elif x == {i}:\n        x = {i}\n" for i in range(1, 5))
+    + "    else:\n        x = 9\n"
+)
+WITH_HEAVY = (
+    "def f(a, b, c):\n"
+    "    with a:\n"
+    "        with b:\n"
+    "            with c:\n"
+    "                if a:\n"
+    "                    return 1\n"
+)
+NESTED_COMPREHENSION = "def f(rows):\n    return [[c for c in r if c] for r in rows if r]\n"
+TRY_SHAPES = (
+    "def f(x):\n"
+    "    try:\n"
+    "        x()\n"  # the try body runs on every path: 0
+    "    except ValueError:\n"
+    "        if x:\n"  # the handler is 1, and the body of this if 2
+    "            return 1\n"
+    "    else:\n"
+    "        return 2\n"
+    "    finally:\n"
+    "        x = None\n"
+)
+MATCH_ARMS = (
+    "def f(x):\n"
+    "    match x:\n"
+    "        case 1:\n"
+    "            return 1\n"
+    "        case _:\n"
+    "            for y in x:\n"
+    "                return y\n"
+)
+LOOP_ELSE = (
+    "def f(xs):\n    for x in xs:\n        pass\n    else:\n        while xs:\n            pass\n"
+)
+NESTED_DEF = (
+    "def outer(x):\n"
+    "    if x:\n"
+    "        def inner(y):\n"
+    "            if y:\n"
+    "                if y > 1:\n"
+    "                    return 2\n"
+    "            return 0\n"
+    "        return inner\n"
+    "    return None\n"
+)
+
+NESTING = [
+    ("straight-line code is 0, not blank", "def f(x):\n    return x\n", "f", 0),
+    ("one if is 1", "def f(x):\n    if x:\n        return 1\n", "f", 1),
+    ("five ifs one inside the next are 5", nested_ifs(5), "f", 5),
+    ("four sequential ifs at one level are 1", SEQUENTIAL_IFS, "f", 1),
+    ("an elif chain adds one level, not one per branch", ELIF_CHAIN, "f", 1),
+    ("an else that opens with an if is one deeper", IF_ELSE_IF, "f", 2),
+    ("with scopes a resource and does not accumulate", WITH_HEAVY, "f", 1),
+    ("a nested comprehension adds no level", NESTED_COMPREHENSION, "f", 0),
+    ("try and finally add none, except and else one", TRY_SHAPES, "f", 2),
+    ("a match arm is one level", MATCH_ARMS, "f", 2),
+    ("a loop else sits at the level of the loop body", LOOP_ELSE, "f", 2),
+    ("a nested function does not deepen the one around it", NESTED_DEF, "outer", 1),
+    ("and is measured on its own", NESTED_DEF, "outer.inner", 2),
+]
+
+
+@pytest.mark.parametrize(
+    "_label,source,name,expected", NESTING, ids=[label for label, *_ in NESTING]
+)
+def test_nesting_depth_of_each_construct(_label, source, name, expected):
+    """The mapping docs/structure.md declares. A change to the walk moves one of these numbers,
+    and the test id says which construct."""
+    assert complexities(source)[name].nesting == expected
+
+
+def declare_max_nesting(tmp_path: pathlib.Path, value: int) -> None:
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-nesting = {value}\n")
+
+
+def test_without_max_nesting_a_deeper_function_is_advisory_and_passes(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": nested("buried", 2)})
+    commit({"app/a.py": nested("buried", 3)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 buried: nesting 2 → 3, advisory" in out
+
+
+def test_without_max_nesting_a_new_deep_function_never_fails(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_a_function_that_got_shallower_is_not_reported(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 2)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_new_function_over_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 3)
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 buried: nesting 4, new (max 3)" in out
+
+
+def test_with_max_nesting_a_function_that_crossed_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 3)
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 buried: nesting 3 → 4, over the max of 3" in out
+
+
+def test_with_max_nesting_a_function_already_over_it_that_stayed_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 4) + "def helper():\n    return 1\n"})
+    commit({"app/a.py": nested("buried", 4) + "def helper():\n    return 2\n"})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_function_already_over_it_that_got_shallower_passes(
+    repo, capsys, tmp_path
+):
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 4)})
+    commit({"app/a.py": nested("buried", 3)})
+    code, out = run(capsys)
+    assert (code, "nesting" in out) == (0, False)
+
+
+def test_with_max_nesting_a_function_already_over_it_that_deepened_is_advisory(
+    repo, capsys, tmp_path
+):
+    """Gated the way cognitive is: already over it and deeper does not fail, but it prints."""
+    setup, commit = repo
+    declare_max_nesting(tmp_path, 2)
+    setup({"app/a.py": nested("buried", 3)})
+    commit({"app/a.py": nested("buried", 4)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 buried: nesting 3 → 4, advisory" in out
+
+
+@pytest.mark.parametrize("value", ["3", -1, 2.5, True])
+def test_a_max_nesting_that_is_not_a_whole_number_cannot_run(repo, capsys, tmp_path, value):
+    setup, commit = repo
+    toml = {"3": '"3"', -1: "-1", 2.5: "2.5", True: "true"}[value]
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-nesting = {toml}\n")
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("buried", 1)})
+    assert main(["--base", "main", "app"]) == 2
+    assert "max-nesting in [tool.structure-check] must be a whole number" in (
+        capsys.readouterr().err
+    )
+
+
+def test_deepest_functions_lists_a_deep_function_under_the_complexity_limit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.py").write_text(
+        nested("deep", 4) + nested("shallow", 1) + "def flat():\n    return 1\n"
+    )
+    assert heavy_functions(["app"], 10) == []
+    deepest = deepest_functions(measured_functions(["app"]))
+    assert [(f.name, f.nesting, f.complexity) for f in deepest] == [
+        ("deep", 4, 5),
+        ("shallow", 1, 2),
+    ]
