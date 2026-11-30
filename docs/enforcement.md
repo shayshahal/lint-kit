@@ -45,6 +45,13 @@ this exact workflow bound as a required check through a ruleset required-workflo
 equivalent trusted source. A job name alone is not a unique check identity, so enforcement is not
 claimed before those protections are present.
 
+The structure check's limits are not guarded. `max-complexity`, `max-nesting` and `max-npath` live
+in `[tool.structure-check]` of the adopter's `pyproject.toml`, which the policy guard does not
+enroll (TOML adapters are deferred; see [support.md](support.md)). The guard does enroll
+`tools/python/structure_check.py` itself, so the rules cannot change unnoticed, but a branch can
+raise a limit in `pyproject.toml` and no automatic check notices: review a change to that table
+the way you would review a change to the checker.
+
 Blocking code checks normally charge only what the branch introduced. The structure tools compare
 with the merge-base of the branch and its base, and fallow reports an inherited finding as
 inherited; what the base already had never fails. The ESLint sets are narrowed the same way and

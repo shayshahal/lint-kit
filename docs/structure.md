@@ -248,6 +248,35 @@ At 1000 the one merge is a new 1,728-path function (`ImportService._find_same_pr
 On this repository's own `tools/python`, 1000 would have failed 1 of 8 merges: #8, which moved
 the Python tools into `tools/python`.
 
+### No tolerance band
+
+Any worsening fails: a function at complexity 10 that gains one necessary branch fails the push.
+BAML calls a change significant only past a step per measure (3 for cyclomatic and cognitive),
+so #84 asked whether the gate should tolerate a declared step before a worsening counts. It does
+not, and the reason is the replay below, not taste.
+
+The last 23 merges that touched JewelryX's backend (22 changed a function in `app`, at
+`97af21eb5`), replayed through the complexity gate with each step. A step applies only to a
+function that has a base to grow from, so a new function over the limit fails whatever the step.
+
+| step | merges failing on complexity | on cognitive | on either | what the step lets through that failed at 0 |
+| ---: | ---: | ---: | ---: | --- |
+| 0 (today) | 4 | 5 | 6 | |
+| 1 | 2 | 5 | 5 | `OrderService.place` complexity 17 → 18; `parse_product_row` 23 → 24 |
+| 2 | 2 | 5 | 5 | the same, and `ImportService.preview_unified_import` 21 → 23 |
+| 3 | 2 | 4 | 4 | the same, and `ReportService.generate` cognitive 8 → 11 |
+
+What fails at step 0 is mostly new functions: `complete_interrupted_refunds` (11, cognitive 19),
+`_find_same_products` (11, cognitive 28), `product_width_range_mm` and `move_legacy_size`, plus
+`_refund_placement_payment` crossing from 9 to 13. No step changes those. What a step does let
+through is the function already well over the limit growing a little more — `place` at 17,
+`parse_product_row` at 23 — which is the slow creep the dampener exists to stop. One step saves
+one merge in 22, by passing exactly that.
+
+So every worsening still counts. A function that has to grow past the limit is a reason to
+split it in the same branch, and the push says so. `python/replay_structure.py --steps 0,1,2,3`
+reproduces the table from a clone.
+
 ### Exits
 
 The ways out of a function: each explicit `return` and `raise` outside a nested function or
