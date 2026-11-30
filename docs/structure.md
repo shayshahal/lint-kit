@@ -117,6 +117,10 @@ the branch changed no `.py` file in them.
   inside. Cognitive complexity already charges for depth, but never says what the depth is, and
   a function can sit four blocks deep while staying under both complexity limits. It never fails
   a push unless the project declares `max-nesting`; see [Nesting depth](#nesting-depth).
+- **NPath**: how many acyclic paths run through a function. Branches in sequence multiply, so
+  eight `if`s in a row are complexity 9 and NPath 256; cyclomatic and cognitive complexity call
+  that a bit more than one branch. It never fails a push or prints a line unless the project
+  declares `max-npath`; see [NPath](#npath).
 - **Duplication** with [jscpd](https://github.com/kucherenko/jscpd), over the folders as they are
   and as they were at base. A clone fails when it wasn't at base **and** most of one of its copies
   is code the branch added. Moving duplicated code to another file passes. So does an
@@ -185,6 +189,62 @@ With no ceiling, 3 of those merges would have printed an advisory line, 4 lines 
 this repository's own `tools/python` (96 functions, 8 merges), 3 would have failed 2 merges and
 4 would have failed 1. `python/replay_structure.py` reproduces both tables from a clone.
 
+### NPath
+
+The count of Nejmeh's NPath (1988) as PMD's `NpathBaseVisitor` computes it, and BAML's
+`codequality` after it: statements in sequence multiply, the branches of one statement add, and a
+condition adds one per `and`/`or` in it. Each Python construct ports a PMD case; where Python has
+no Java counterpart, the cost below is the one chosen, and a test pins each row:
+
+| Python | Paths | PMD case it ports |
+| --- | --- | --- |
+| statements in sequence | the product of each one's paths; straight-line code is 1 | statement block |
+| `if c: A` / `if c: A else: B` | A + (B, or 1) + operators in `c` | `if` |
+| `elif` | an `if` that is the whole `else` | `else if` |
+| `while c: A`, with an `else: B` | A + (B, or 1) + operators in `c` | `while`; the `else` takes the place of the 1 |
+| `for x in xs: A`, with an `else: B` | A + (B, or 1) | foreach |
+| `try: A except: H1 ... else: E finally: F` | A × E + H1 + ... + F, where a missing `else` is 1 and a missing `finally` adds nothing | `try`, which sums its blocks; `else` follows `A` on the same path, so it multiplies |
+| `match` | the arms added, plus the operators in the subject and in each guard | `switch` |
+| `return v` | 1 with no value, else v's paths + operators in `v` | `return` |
+| `a if c else b` | a + b + operators in `c` | conditional expression |
+| `with` | nothing of its own | not a branch |
+| `and` / `or` outside a condition, a `return` or a conditional expression | nothing (`x = a and b` is 1) | an infix expression in PMD |
+| comprehension, lambda, nested `def` or `class` | 1, not walked into | a lambda, or a nested method |
+
+Two departures, both deliberate:
+
+- A condition's own paths are not walked, only its operators counted. That is PMD's rule and
+  BAML's, so `if (x if a else y):` costs what `if z:` does.
+- `return a if c else b` is 2. PMD's visitor counts the children of the returned expression
+  rather than the expression itself, so a conditional returned directly is 1 there while the
+  same conditional assigned is 2. BAML counts the returned expression itself, and so does this.
+
+Python has no `??`, `?.`, `?[]`, `?()` or `let ... else`, so BAML's cases for those have nothing
+to port. `assert` is a statement like any other, 1, as Java's `assert` is in PMD.
+
+NPath is unbounded and grows fast. On JewelryX's backend the largest is about 1.1e43, in a
+910-line function of complexity 50, and `product_to_catalog_item` reaches 3.6e14 at complexity 20,
+because mccabe does not count its 20 conditional expressions. Messages print values of a million
+or more as `1.1e43`; the comparison uses the exact count.
+
+With no `max-npath` declared, NPath prints nothing in the hook. It is not even an advisory line,
+unlike nesting: every branch added in sequence doubles it, so on JewelryX's backend it would have
+printed on 11 of the last 22 merges, 30 lines in all, mostly a function going from 2 paths to 4.
+It is in `--score` instead. Declaring `max-npath` gates it the way nesting is gated, and then a
+function already over it that grew is an advisory line.
+
+Over the same 23 merges (of 3,297 functions in `app`):
+
+| `max-npath` | functions already over it | merges it would have failed |
+| ---: | ---: | ---: |
+| 200 | 143 | 3 |
+| 1000 | 79 | 1 |
+| 10000 | 44 | 1 |
+
+At 1000 the one merge is a new 1,728-path function (`ImportService._find_same_products`).
+On this repository's own `tools/python`, 1000 would have failed 1 of 8 merges: #8, which moved
+the Python tools into `tools/python`.
+
 ### The scores, reported and never gated
 
 ```
@@ -194,11 +254,11 @@ app: verbosity 0.0413, erosion 0.5962, cognitive erosion 0.7420
   erosion:   50931 of 85432 mass in 255 of 3294 functions over complexity 10 (mass = cc x sqrt(sloc))
   cognitive: 68569 of 92415 mass in 285 of 3294 functions
     heaviest over complexity 10 by mass, mccabe (nested functions named as their own):
-    app/api/v1/endpoints/catalog_products.py:1106 browse_products  complexity 50, nesting 7, 910 sloc
-    app/api/v1/endpoints/admin_products.py:127 admin_list_products  complexity 45, nesting 3, 413 sloc
-    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  complexity 62, nesting 2, 205 sloc
-    app/repositories/product_repository.py:3522 ProductRepository.search_with_facets  complexity 30, nesting 2, 204 sloc
-    app/repositories/product_repository.py:945 ProductRepository.list_inventory  complexity 22, nesting 3, 343 sloc
+    app/api/v1/endpoints/catalog_products.py:1106 browse_products  complexity 50, nesting 7, npath 1.1e43, 910 sloc
+    app/api/v1/endpoints/admin_products.py:127 admin_list_products  complexity 45, nesting 3, npath 3.8e12, 413 sloc
+    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  complexity 62, nesting 2, npath 8.1e15, 205 sloc
+    app/repositories/product_repository.py:3522 ProductRepository.search_with_facets  complexity 30, nesting 2, npath 7.1e8, 204 sloc
+    app/repositories/product_repository.py:945 ProductRepository.list_inventory  complexity 22, nesting 3, npath 2.9e7, 343 sloc
     ... and 80 more over 10
     deepest nesting, any complexity:
     app/api/v1/endpoints/catalog_products.py:1106 browse_products  nesting 7, complexity 50
@@ -207,6 +267,13 @@ app: verbosity 0.0413, erosion 0.5962, cognitive erosion 0.7420
     app/api/v1/endpoints/auth.py:298 logout  nesting 5, complexity 6
     app/services/notification_service.py:1008 NotificationService.seed_templates  nesting 5, complexity 17
     ... and 1749 more with nesting
+    most paths (NPath), any complexity:
+    app/api/v1/endpoints/catalog_products.py:1106 browse_products  npath 1.1e43, complexity 50
+    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  npath 8.1e15, complexity 62
+    app/api/v1/endpoints/catalog_products.py:320 product_to_catalog_item  npath 3.6e14, complexity 20
+    app/repositories/product_repository.py:1853 ProductRepository._matches_effective_variant  npath 4.1e13, complexity 32
+    app/api/v1/endpoints/admin_products.py:127 admin_list_products  npath 3.8e12, complexity 45
+    ... and 2017 more with a branch
 ```
 
 `python tools/python/structure_check.py --score app` runs
@@ -234,7 +301,8 @@ walks the files a branch changed, so it can never name a function that was alrea
 inherited complexity is permanently outside what a dampener may say anything about. This is the
 only place in the set that names it, and it is the same measure the gate uses, so the two agree.
 The second list ranks by depth alone, so a deeply nested function shows even when it is under
-the complexity limit: `logout` above sits five blocks deep at complexity 6.
+the complexity limit: `logout` above sits five blocks deep at complexity 6. The third ranks by
+NPath.
 
 Two things to know about reconciling the list with the line above it:
 
@@ -263,7 +331,8 @@ repository root, then on PATH.
 ```toml
 [tool.structure-check]
 max-complexity = 10
-max-nesting = 4  # optional; without it nesting never fails a push
+max-nesting = 4   # optional; without it nesting never fails a push
+max-npath = 1000  # optional; without it NPath never fails a push or prints a line
 ```
 
 ## Time

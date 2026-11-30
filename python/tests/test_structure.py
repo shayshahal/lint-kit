@@ -20,8 +20,10 @@ from structure_check import (
     imports_of,
     main,
     measured_functions,
+    most_paths,
     scb_check_report,
     score_lines,
+    shown,
     sloc_lines,
     unquote_git_path,
 )
@@ -956,3 +958,211 @@ def test_deepest_functions_lists_a_deep_function_under_the_complexity_limit(tmp_
         ("deep", 4, 5),
         ("shallow", 1, 2),
     ]
+
+
+# NPath (#81). Each value is the PMD NpathBaseVisitor case for the Java shape the construct
+# ports, named in the id; docs/structure.md has the same table.
+def body(*lines: str) -> str:
+    return "def f(a, b, c, xs):\n" + "".join(f"    {line}\n" for line in lines)
+
+
+COMBINED = body(
+    "if a and b:",  # if: 1 + 1 (no else) + 1 operator = 3
+    "    x = 1",
+    "for v in xs:",  # foreach: body 2 + 1 = 3
+    "    if v:",
+    "        continue",
+    "try:",  # try: 1 + one catch 1 = 2
+    "    g()",
+    "except ValueError:",
+    "    pass",
+    "return a if c else None",  # return: the conditional's 2 + 0 operators = 2
+)
+
+NPATH = [
+    ("straight-line code: 1", body("x = 1", "g(x)"), 1),
+    ("if without else: then + 1", body("if a:", "    g()"), 2),
+    ("if/else: then + else", body("if a:", "    g()", "else:", "    h()"), 2),
+    ("if a and b: plus one per operator", body("if a and b:", "    g()"), 3),
+    ("if a and b or c: two operators", body("if a and b or c:", "    g()"), 4),
+    (
+        "if/elif/else: Java's else-if",
+        body("if a:", "    g()", "elif b:", "    h()", "else:", "    k()"),
+        3,
+    ),
+    (
+        "nested if: the inner one's paths are the outer's then",
+        body("if a:", "    if b:", "        g()"),
+        3,
+    ),
+    (
+        "eight ifs in a row multiply: 2**8",
+        body(*[f"if a == {i}:\n        g()" for i in range(8)]),
+        256,
+    ),
+    ("while: body + operators + 1", body("while a:", "    g()"), 2),
+    ("while a or b: one operator", body("while a or b:", "    g()"), 3),
+    (
+        "while/else: the else replaces the 1",
+        body("while a:", "    g()", "else:", "    if b:", "        h()"),
+        3,
+    ),
+    ("for: foreach, body + 1", body("for x in xs:", "    g()"), 2),
+    ("for/else: the else replaces the 1", body("for x in xs:", "    g()", "else:", "    h()"), 2),
+    ("try/except: try + catch", body("try:", "    g()", "except ValueError:", "    h()"), 2),
+    (
+        "try with two handlers: try + each catch",
+        body("try:", "    g()", "except ValueError:", "    h()", "except KeyError:", "    k()"),
+        3,
+    ),
+    (
+        "try/finally: try + finally, as PMD sums them",
+        body("try:", "    g()", "finally:", "    h()"),
+        2,
+    ),
+    (
+        "try/except/else: else multiplies the try block",
+        body(
+            "try:", "    g()", "except ValueError:", "    h()", "else:", "    if a:", "        k()"
+        ),
+        3,
+    ),
+    (
+        "match: switch, the arms added",
+        body(
+            "match a:",
+            "    case 1:",
+            "        g()",
+            "    case 2:",
+            "        h()",
+            "    case _:",
+            "        k()",
+        ),
+        3,
+    ),
+    (
+        "match guard: its operators add",
+        body("match a:", "    case 1 if b and c:", "        g()", "    case _:", "        h()"),
+        3,
+    ),
+    ("return without a value: 1", body("return"), 1),
+    ("return a and b: its operators add", body("return a and b"), 2),
+    ("x = a and b outside a condition: 1", body("x = a and b", "return x"), 1),
+    ("conditional expression: then + else", body("x = g() if a else h()"), 2),
+    ("conditional expression with an operator", body("x = g() if a and b else h()"), 3),
+    ("with adds nothing", body("with a:", "    if b:", "        g()"), 2),
+    ("a comprehension and its filters are 1", body("return [x for x in xs if x and a]"), 1),
+    ("a lambda is 1 and not entered", body("k = lambda: g() if a else h()", "return k"), 1),
+    (
+        "a nested function is 1 here",
+        body("def inner():", "    if a:", "        g()", "return inner"),
+        1,
+    ),
+    ("one combined shape: 3 * 3 * 2 * 2", COMBINED, 36),
+]
+
+
+@pytest.mark.parametrize("_label,source,expected", NPATH, ids=[label for label, *_ in NPATH])
+def test_npath_of_each_construct(_label, source, expected):
+    assert complexities(source)["f"].npath == expected
+
+
+def sequential(name: str, ifs: int) -> str:
+    """`ifs` ifs in a row: NPath 2**ifs, complexity ifs + 1, nesting 1."""
+    steps = "".join(f"    if x == {i}:\n        x += 1\n" for i in range(ifs))
+    return f"def {name}(x):\n{steps}    return x\n\n\n"
+
+
+def declare_max_npath(tmp_path: pathlib.Path, value: int) -> None:
+    (tmp_path / "pyproject.toml").write_text(f"[tool.structure-check]\nmax-npath = {value}\n")
+
+
+def test_without_max_npath_no_push_fails_or_prints_on_paths(repo, capsys):
+    """Eight ifs in a row: complexity 9, under the limit, and 256 paths. Undeclared, NPath is
+    not even an advisory line: every branch added in sequence doubles it, so it would print on
+    half of all pushes."""
+    setup, commit = repo
+    setup({"app/a.py": sequential("fan", 2)})
+    commit({"app/a.py": sequential("fan", 8) + branchy("new", 8)})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_equal_paths_at_base_and_head_are_not_reported(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": sequential("fan", 3)})
+    commit({"app/a.py": sequential("fan", 3).replace("x += 1", "x += 2")})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_new_function_over_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 200)
+    setup({"app/a.py": ""})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 fan: npath 256, new (max 200)" in out
+
+
+def test_with_max_npath_a_function_that_crossed_it_fails(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 200)
+    setup({"app/a.py": sequential("fan", 7)})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 1
+    assert "app/a.py:1 fan: npath 128 → 256, over the max of 200" in out
+
+
+def test_with_max_npath_a_function_already_over_it_that_stayed_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 8)})
+    commit({"app/a.py": sequential("fan", 8).replace("x += 1", "x += 2")})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_function_already_over_it_that_got_simpler_passes(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 8)})
+    commit({"app/a.py": sequential("fan", 7)})
+    code, out = run(capsys)
+    assert (code, "npath" in out) == (0, False)
+
+
+def test_with_max_npath_a_function_already_over_it_that_grew_is_advisory(repo, capsys, tmp_path):
+    setup, commit = repo
+    declare_max_npath(tmp_path, 100)
+    setup({"app/a.py": sequential("fan", 7)})
+    commit({"app/a.py": sequential("fan", 8)})
+    code, out = run(capsys)
+    assert code == 0
+    assert "app/a.py:1 fan: npath 128 → 256, advisory" in out
+
+
+def test_shown_keeps_small_values_exact_and_shortens_huge_ones():
+    """NPath on JewelryX's backend reaches 44 digits, which no float holds."""
+    assert [shown(v) for v in (0, 256, 999_999, 1_000_000, 159_376_896)] == [
+        "0",
+        "256",
+        "999999",
+        "1.0e6",
+        "1.5e8",
+    ]
+    assert shown(11_919_890_921_753_679_142_034_546_691_811_696_233_676_800) == "1.1e43"
+    assert shown(2**2000).endswith("e602")
+
+
+def test_most_paths_lists_a_fan_of_ifs_under_the_complexity_limit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.py").write_text(
+        sequential("fan", 8) + sequential("pair", 1) + "def flat():\n    return 1\n"
+    )
+    assert heavy_functions(["app"], 10) == []
+    ranked = most_paths(measured_functions(["app"]))
+    assert [(f.name, f.npath, f.complexity) for f in ranked] == [("fan", 256, 9), ("pair", 2, 2)]

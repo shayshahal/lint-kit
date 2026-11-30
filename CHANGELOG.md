@@ -13,6 +13,12 @@ notes, and `test/version.test.js` fails until the two agree.
   or one that crossed it. `--score` adds the depth to each heavy function and lists the deepest
   functions at any complexity. The mapping is in
   [docs/structure.md](docs/structure.md#nesting-depth).
+- **NPath in the Python structure check** (#81): the acyclic paths through each function, as PMD
+  counts them, so eight `if`s in a row read as 256 paths rather than complexity 9. It prints
+  nothing in the hook and fails nothing unless the project declares `max-npath`, and is then
+  gated like nesting. `--score` adds it to each heavy function and lists the functions with the
+  most paths. The mapping from Python constructs to PMD's cases is in
+  [docs/structure.md](docs/structure.md#npath).
 
 ## 0.6.1
 

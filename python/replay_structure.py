@@ -1,7 +1,7 @@
 """Replay structure_check's per-function measures over a repository's past merges.
 
     uv run python replay_structure.py --repo <clone> --folder packages/backend --scope app \
-        --merges 23 [--ceilings 3,4,5]
+        --merges 23 [--ceilings nesting=3,4,5 --ceilings npath=200,1000]
 
 The evidence behind a gate's numbers. For each of the last `--merges` first-parent merges that
 touched `--folder`, it measures every function in the `.py` files the merged branch changed under
@@ -11,7 +11,8 @@ have on that branch's last push. It prints, for each optional measure:
 - its distribution over the scope in the checked-out tree;
 - for each ceiling, how many functions are already over it, and which merges it would have
   failed: a new function over it, or one that crossed it (the cognitive measure's rule);
-- with no ceiling, which merges would have printed an advisory line, and for what.
+- which merges made an existing function worse on it: with no ceiling, the advisory lines
+  the hook prints for the measures that print one.
 
 It reads history and the checked-out tree only, and writes nothing. Not shipped: `init` copies
 `tools/`, and this is the development evidence for what lives there.
@@ -36,7 +37,7 @@ from structure_check import (  # noqa: E402
     python_in_name_status,
 )
 
-OPTIONAL_MEASURES = ("nesting",)
+DEFAULT_CEILINGS = {"nesting": [3, 4, 5], "npath": [200, 1000, 10000]}
 
 
 def git(repo: pathlib.Path, *args: str) -> str:
@@ -97,7 +98,7 @@ def gated(change: FunctionChange, measure: str, ceiling: int) -> bool:
 
 
 def worse(change: FunctionChange, measure: str) -> bool:
-    """An existing function that got worse on the measure: an advisory line."""
+    """An existing function that got worse on the measure."""
     was, now = change.value(measure)
     return was is not None and now > was
 
@@ -132,13 +133,27 @@ def named(picked: list[tuple[Merge, list[FunctionChange]]], measure: str) -> str
     )
 
 
+def bands(counts: collections.Counter[int]) -> list[tuple[str, int]]:
+    """Each value with its count, or, when there are more than a dozen values, power-of-two bands:
+    NPath runs into the millions."""
+    if len(counts) <= 12:
+        return [(str(value), counts[value]) for value in sorted(counts)]
+    banded: collections.Counter[int] = collections.Counter()
+    for value, functions in counts.items():
+        banded[max(value - 1, 0).bit_length()] += functions
+    return [
+        (str(1 << band) if band < 2 else f"{(1 << (band - 1)) + 1}–{1 << band}", banded[band])
+        for band in sorted(banded)
+    ]
+
+
 def print_measure(
     measure: str, counts: collections.Counter[int], merges: list[Merge], ceilings: list[int]
 ) -> None:
     print(f"## {measure}: {sum(counts.values())} functions\n")
     print("| value | functions |\n| ---: | ---: |")
-    for value in sorted(counts):
-        print(f"| {value} | {counts[value]} |")
+    for label, functions in bands(counts):
+        print(f"| {label} | {functions} |")
     print(f"\n### max-{measure} over {len(merges)} merges that changed a function\n")
     print("| ceiling | already over | merges failed | what fails them |")
     print("| ---: | ---: | ---: | --- |")
@@ -146,10 +161,10 @@ def print_measure(
         over = sum(n for value, n in counts.items() if value > ceiling)
         failing = selected(merges, lambda c, ceiling=ceiling: gated(c, measure, ceiling))
         print(f"| {ceiling} | {over} | {len(failing)} | {named(failing, measure)} |")
-    advisory = selected(merges, lambda c: worse(c, measure))
-    lines = sum(len(changes) for _, changes in advisory)
-    print(f"\nNo ceiling: {len(advisory)} merges print {lines} advisory line(s):")
-    print(f"{named(advisory, measure)}\n")
+    worsened = selected(merges, lambda c: worse(c, measure))
+    functions = sum(len(changes) for _, changes in worsened)
+    print(f"\nMade an existing function worse: {len(worsened)} merges, {functions} function(s):")
+    print(f"{named(worsened, measure)}\n")
 
 
 def main() -> int:
@@ -158,17 +173,25 @@ def main() -> int:
     parser.add_argument("--folder", required=True, help="the Python project, from the repo root")
     parser.add_argument("--scope", default=".", help="what structure_check is given, in --folder")
     parser.add_argument("--merges", type=int, default=23)
-    parser.add_argument("--ceilings", default="3,4,5")
+    parser.add_argument(
+        "--ceilings",
+        action="append",
+        default=[],
+        help="measure=a,b,c; once per measure, the defaults for the rest",
+    )
     args = parser.parse_args()
     scope = f"{args.folder}/{args.scope}".removesuffix("/.")
-    ceilings = [int(value) for value in args.ceilings.split(",")]
+    ceilings = dict(DEFAULT_CEILINGS)
+    for given in args.ceilings:
+        measure, _, values = given.partition("=")
+        ceilings[measure] = [int(value) for value in values.split(",")]
 
     head = git(args.repo, "rev-parse", "--short=9", "HEAD").strip()
     shas = merges_touching(args.repo, args.folder, args.merges)
     merges = [merge for sha in shas if (merge := measure_merge(args.repo, sha, scope)).changes]
     print(f"# {scope} at {head}: the last {len(shas)} merges touching {args.folder}\n")
-    for measure in OPTIONAL_MEASURES:
-        print_measure(measure, distribution(args.repo, scope, measure), merges, ceilings)
+    for measure, values in ceilings.items():
+        print_measure(measure, distribution(args.repo, scope, measure), merges, values)
     return 0
 
 

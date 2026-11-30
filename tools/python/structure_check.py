@@ -19,6 +19,8 @@ branch introduced, never on what was already there:
   the cyclomatic one, so holding all of them still is a much bigger ask;
 - nesting depth, the same way as cognitive, but only when `max-nesting` is declared. Without
   it, a function the branch made deeper is an advisory line that never fails;
+- NPath, the acyclic paths through a function, the same way as nesting with `max-npath`. Without
+  it, nothing is printed: one more `if` in sequence doubles it, so it would print on most pushes;
 - duplication (jscpd, on the paths as they are and as they were at base): a clone that is not
   at base, and most of one of its copies is code the branch added. jscpd's own "new" alone
   would also count an old clone that grew by a token at its edge, as appending a function
@@ -37,9 +39,9 @@ reasons a diff cannot see, so it is there to compare two runs, not to gate one. 
 pre-push step: the first uvx run downloads scb-check's dependencies.
 
 The paths (default: the current folder) limit all of them. The limit is `max-complexity` in
-[tool.structure-check] of ./pyproject.toml, 10 without one; `max-nesting` there is optional.
-Exits 0 when nothing new is worse (and when no .py file changed), 1 when something is, 2 when it
-cannot run.
+[tool.structure-check] of ./pyproject.toml, 10 without one; `max-nesting` and `max-npath` there
+are optional. Exits 0 when nothing new is worse (and when no .py file changed), 1 when something
+is, 2 when it cannot run.
 """
 
 from __future__ import annotations
@@ -346,6 +348,79 @@ def nesting_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return _deepest(function.body, 0)
 
 
+# NPath (Nejmeh 1988): how many acyclic paths run through a function, counted the way PMD's
+# NpathBaseVisitor and BAML's npath.rs count them. Statements in sequence multiply, the branches of
+# one statement add, and a condition adds one per `and`/`or` in it. A lambda, a comprehension and a
+# nested function or class are one path each and are not walked into. docs/structure.md maps each
+# Python construct to the case it ports.
+ONE_PATH = (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, *NESTED_SCOPES)
+
+
+def boolean_operators(node: ast.AST) -> int:
+    """The `and`/`or` operators in `node`, outside the ones a lambda or comprehension holds:
+    `a and b or c` is 2."""
+    if isinstance(node, ONE_PATH):
+        return 0
+    own = len(node.values) - 1 if isinstance(node, ast.BoolOp) else 0
+    return own + sum(boolean_operators(child) for child in ast.iter_child_nodes(node))
+
+
+def _npath_of_block(statements: list[ast.stmt]) -> int:
+    """Statements in sequence multiply. An absent block, such as a missing `else`, is one path."""
+    return math.prod(npath_of_node(statement) for statement in statements)
+
+
+def _npath_of_try(node: ast.Try | ast.TryStar) -> int:
+    """PMD's try: the protected block, plus each handler, plus `finally` when there is one. A
+    `try`'s `else` runs after the protected block on the same path, so the two multiply."""
+    return (
+        _npath_of_block(node.body) * _npath_of_block(node.orelse)
+        + sum(_npath_of_block(handler.body) for handler in node.handlers)
+        + (_npath_of_block(node.finalbody) if node.finalbody else 0)
+    )
+
+
+def _npath_of_match(node: ast.Match) -> int:
+    """PMD's switch: each arm's paths added, plus the operators in what is matched. A guard is a
+    condition, so its operators add too."""
+    arms = sum(
+        _npath_of_block(case.body) + (boolean_operators(case.guard) if case.guard else 0)
+        for case in node.cases
+    )
+    return arms + boolean_operators(node.subject)
+
+
+def npath_of_node(node: ast.AST) -> int:
+    """The paths through `node`. A condition's own paths are not walked, only its operators
+    counted, as PMD and BAML do."""
+    if isinstance(node, ONE_PATH):
+        return 1
+    if isinstance(node, (ast.If, ast.While)):
+        # an `elif` is an `if` alone in `orelse`, so the chain adds up as Java's `else if` does
+        branches = _npath_of_block(node.body) + _npath_of_block(node.orelse)
+        return branches + boolean_operators(node.test)
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return _npath_of_block(node.body) + _npath_of_block(node.orelse)
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        return _npath_of_try(node)
+    if isinstance(node, ast.Match):
+        return _npath_of_match(node)
+    if isinstance(node, ast.Return):
+        if node.value is None:
+            return 1
+        return npath_of_node(node.value) + boolean_operators(node.value)
+    if isinstance(node, ast.IfExp):
+        branches = npath_of_node(node.body) + npath_of_node(node.orelse)
+        return branches + boolean_operators(node.test)
+    return math.prod(npath_of_node(child) for child in ast.iter_child_nodes(node))
+
+
+def npath_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """One function's NPath: 1 for straight-line code, 2 for one `if`, 256 for eight in a row.
+    Unbounded, as in PMD: a long run of sequential branches is a very large number."""
+    return _npath_of_block(function.body)
+
+
 @dataclass(frozen=True)
 class Measures:
     """What the walk measures for one function."""
@@ -355,6 +430,7 @@ class Measures:
     complexity: int
     cognitive: int
     nesting: int
+    npath: int
 
 
 def measures_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Measures:
@@ -364,6 +440,7 @@ def measures_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Measures:
         complexity=complexity_of(function),
         cognitive=cognitive_of(function),
         nesting=nesting_of(function),
+        npath=npath_of(function),
     )
 
 
@@ -404,6 +481,16 @@ def complexities(source: str) -> dict[str, Measures]:
     return found
 
 
+def shown(value: int) -> str:
+    """A measure as a message prints it: exact under a million, else two significant digits and
+    the power of ten, as `1.2e43`. NPath runs that far, past what a float holds, so the digits
+    are cut from the integer rather than formatted from a float. Compared exactly either way."""
+    digits = str(value)
+    if len(digits) <= 6:
+        return digits
+    return f"{digits[0]}.{digits[1]}e{len(digits) - 1}"
+
+
 def measure_regressions(
     where: str,
     measure: str,
@@ -424,26 +511,43 @@ def measure_regressions(
     if now <= limit:
         return []
     if was is None:
-        return [Regression(where, f"{measure} {now}, new (max {limit})")]
+        return [Regression(where, f"{measure} {shown(now)}, new (max {shown(limit)})")]
     if was <= limit:
-        return [Regression(where, f"{measure} {was} → {now}, over the max of {limit}")]
+        return [
+            Regression(
+                where, f"{measure} {shown(was)} → {shown(now)}, over the max of {shown(limit)}"
+            )
+        ]
     if already_over_grew and now > was:
-        return [Regression(where, f"{measure} {was} → {now}, already over {limit} and grew")]
+        return [
+            Regression(
+                where,
+                f"{measure} {shown(was)} → {shown(now)}, already over {shown(limit)} and grew",
+            )
+        ]
     return []
 
 
 # The measures that only gate when a project declares a maximum for them, under this key in
-# [tool.structure-check]. Undeclared, a function that got worse on one is an advisory line.
-OPTIONAL_MAXIMA = {"nesting": "max-nesting"}
+# [tool.structure-check].
+OPTIONAL_MAXIMA = {"nesting": "max-nesting", "npath": "max-npath"}
+# Of those, the ones that print an advisory line for a function the branch made worse even when
+# no maximum is declared. Not NPath: every branch added in sequence doubles it, so on JewelryX's
+# backend it would have printed on 11 of the last 22 merges, mostly "npath 2 → 4". Nesting printed
+# on 3 of them.
+ADVISORY_UNDECLARED = frozenset({"nesting"})
 
 
 def advisory_or_gated(
     where: str, measure: str, was: int | None, now: int, limit: int | None
 ) -> list[Regression]:
     """An optional measure of one function. With a declared maximum it is gated the way the
-    cognitive measure is: a new function over it or one that crossed it fails. Whatever else got
-    worse — no maximum declared, still under it, or already over it — is printed as advisory,
-    and a new function with no maximum to cross is not reported at all."""
+    cognitive measure is: a new function over it or one that crossed it fails, and whatever else
+    got worse, under it or already over it, is printed as advisory. With none declared, it is
+    advisory for the measures in ADVISORY_UNDECLARED and silent for the rest. A new function with
+    no maximum to cross is never reported."""
+    if limit is None and measure not in ADVISORY_UNDECLARED:
+        return []
     gated = (
         measure_regressions(where, measure, was, now, limit, already_over_grew=False)
         if limit is not None
@@ -453,7 +557,7 @@ def advisory_or_gated(
         return gated
     if was is None or now <= was:
         return []
-    return [Regression(where, f"{measure} {was} → {now}, advisory", advisory=True)]
+    return [Regression(where, f"{measure} {shown(was)} → {shown(now)}, advisory", advisory=True)]
 
 
 def complexity_regressions(
@@ -490,13 +594,14 @@ def complexity_regressions(
                 limit,
                 already_over_grew=False,
             )
-            found += advisory_or_gated(
-                where,
-                "nesting",
-                was.nesting if was else None,
-                now.nesting,
-                optional_limits["nesting"],
-            )
+            for measure, limit_of_measure in optional_limits.items():
+                found += advisory_or_gated(
+                    where,
+                    measure,
+                    getattr(was, measure) if was else None,
+                    getattr(now, measure),
+                    limit_of_measure,
+                )
     return found
 
 
@@ -771,6 +876,7 @@ class MeasuredFunction:
     complexity: int
     sloc: int
     nesting: int
+    npath: int
 
     @property
     def mass(self) -> float:
@@ -851,9 +957,18 @@ def measured_functions(paths: list[str]) -> list[MeasuredFunction]:
                     measures.complexity,
                     function_sloc(code, measures.line, measures.end_line),
                     measures.nesting,
+                    measures.npath,
                 )
             )
     return found
+
+
+def most_paths(functions: list[MeasuredFunction]) -> list[MeasuredFunction]:
+    """The functions with more than one path, most first, at any complexity: eight `if`s in a row
+    are complexity 9 and 256 paths."""
+    branching = [function for function in functions if function.npath > 1]
+    branching.sort(key=lambda function: (-function.npath, function.path, function.line))
+    return branching
 
 
 def deepest_functions(functions: list[MeasuredFunction]) -> list[MeasuredFunction]:
@@ -960,7 +1075,10 @@ def score(paths: list[str]) -> int:
             f"heaviest over complexity {limit} by mass, mccabe (nested functions named as their "
             "own):",
             heavy_among(functions, limit),
-            lambda f: f"complexity {f.complexity}, nesting {f.nesting}, {f.sloc} sloc",
+            lambda f: (
+                f"complexity {f.complexity}, nesting {f.nesting}, npath {shown(f.npath)}, "
+                f"{f.sloc} sloc"
+            ),
             f"more over {limit}",
         )
         print_ranked(
@@ -968,6 +1086,12 @@ def score(paths: list[str]) -> int:
             deepest_functions(functions),
             lambda f: f"nesting {f.nesting}, complexity {f.complexity}",
             "more with nesting",
+        )
+        print_ranked(
+            "most paths (NPath), any complexity:",
+            most_paths(functions),
+            lambda f: f"npath {shown(f.npath)}, complexity {f.complexity}",
+            "more with a branch",
         )
     return 0
 
