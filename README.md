@@ -540,6 +540,8 @@ identity. See [docs/support.md](docs/support.md) and
 ## Develop
 
 `tools/` holds exactly what `init` copies; `python/` is the dev environment for `tools/python`.
+To add a rule, start with [docs/contributing.md](docs/contributing.md): which engine it belongs to,
+what it has to show before it is written, and where its code, tests and explanation go.
 
 ```sh
 pnpm install && (cd python && uv sync)
