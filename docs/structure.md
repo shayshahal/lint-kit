@@ -121,6 +121,9 @@ the branch changed no `.py` file in them.
   eight `if`s in a row are complexity 9 and NPath 256; cyclomatic and cognitive complexity call
   that a bit more than one branch. It never fails a push or prints a line unless the project
   declares `max-npath`; see [NPath](#npath).
+- **Exits**, the `return`s and `raise`s plus a reachable end, are reported in `--score` and never
+  gated; see [Exits](#exits). Fan-in and fan-out are not measured, for the reason in
+  [Not measured](#not-measured-fan-in-and-fan-out).
 - **Duplication** with [jscpd](https://github.com/kucherenko/jscpd), over the folders as they are
   and as they were at base. A clone fails when it wasn't at base **and** most of one of its copies
   is code the branch added. Moving duplicated code to another file passes. So does an
@@ -245,6 +248,44 @@ At 1000 the one merge is a new 1,728-path function (`ImportService._find_same_pr
 On this repository's own `tools/python`, 1000 would have failed 1 of 8 merges: #8, which moved
 the Python tools into `tools/python`.
 
+### Exits
+
+The ways out of a function: each explicit `return` and `raise` outside a nested function or
+lambda, plus one more when control can run off the end of the body. A function whose body is a
+single `return` has 1 exit, not 2. BAML always adds that last one; here it is added only when
+the end is reachable, so an `if`/`else` that returns on both sides is 2, and an endless
+`while True:` worker loop with no `return` is 0.
+
+Reachability is read from the statements alone, with no inference. A `while True:` with no
+`break` out of it, a `try` whose `finally` leaves, an `if` and `else` that both leave, and a
+`match` with an unguarded catch-all arm whose arms all leave are each followed by nothing. A
+`for` loop can run zero times, so it never ends a function. A call that never returns
+(`sys.exit()`, a `NoReturn` function), `assert False` and a context manager that swallows an
+exception are not modeled, so each still counts the end as reachable.
+
+Exits are reported, never gated: they are in `--score`, beside the other measures, and never in
+the hook. On JewelryX's backend 2,047 of 3,297 functions have 1 exit, and the most is 18, in a
+function of complexity 32.
+
+### Not measured: fan-in and fan-out
+
+BAML also counts each function's distinct callers and callees. This check does not, because in
+a Python backend most of them cannot be named without guessing.
+
+A call is resolved only through what its module says: a function or class it defines, a name it
+imports from a project module that defines it, or `module.f()` through a module it imports.
+`self.f()` is unknown (a subclass may override `f`), and so are `obj.f()`, a call through a
+parameter, `getattr`, `functools.partial` and a call of a call. Naming those takes type
+inference. A function's fan-in is known only when no unknown call could reach it by its name,
+it is not passed around as a value, and no decorator replaces it.
+
+On JewelryX's backend that leaves 9,811 of the 22,473 call sites unknown, against 5,409 resolved
+to a project function (the other 7,253 are builtins and library calls). Fan-out would be known
+for 23% of the 3,297 functions, fan-in for 23%, and both for 10%. Most of the backend is methods
+called through `self` or through a service object. A column of "unknown" on most rows is not a
+signal, so neither is printed. `python/probe_call_resolution.py <project> <package>` reproduces
+the count.
+
 ### The scores, reported and never gated
 
 ```
@@ -254,11 +295,11 @@ app: verbosity 0.0413, erosion 0.5962, cognitive erosion 0.7420
   erosion:   50931 of 85432 mass in 255 of 3294 functions over complexity 10 (mass = cc x sqrt(sloc))
   cognitive: 68569 of 92415 mass in 285 of 3294 functions
     heaviest over complexity 10 by mass, mccabe (nested functions named as their own):
-    app/api/v1/endpoints/catalog_products.py:1106 browse_products  complexity 50, nesting 7, npath 1.1e43, 910 sloc
-    app/api/v1/endpoints/admin_products.py:127 admin_list_products  complexity 45, nesting 3, npath 3.8e12, 413 sloc
-    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  complexity 62, nesting 2, npath 8.1e15, 205 sloc
-    app/repositories/product_repository.py:3522 ProductRepository.search_with_facets  complexity 30, nesting 2, npath 7.1e8, 204 sloc
-    app/repositories/product_repository.py:945 ProductRepository.list_inventory  complexity 22, nesting 3, npath 2.9e7, 343 sloc
+    app/api/v1/endpoints/catalog_products.py:1106 browse_products  complexity 50, nesting 7, npath 1.1e43, exits 1, 910 sloc
+    app/api/v1/endpoints/admin_products.py:127 admin_list_products  complexity 45, nesting 3, npath 3.8e12, exits 1, 413 sloc
+    app/repositories/product_repository.py:1485 ProductRepository._build_catalog_base_match  complexity 62, nesting 2, npath 8.1e15, exits 1, 205 sloc
+    app/repositories/product_repository.py:3522 ProductRepository.search_with_facets  complexity 30, nesting 2, npath 7.1e8, exits 1, 204 sloc
+    app/repositories/product_repository.py:945 ProductRepository.list_inventory  complexity 22, nesting 3, npath 2.9e7, exits 1, 343 sloc
     ... and 80 more over 10
     deepest nesting, any complexity:
     app/api/v1/endpoints/catalog_products.py:1106 browse_products  nesting 7, complexity 50

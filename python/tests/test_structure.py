@@ -1166,3 +1166,92 @@ def test_most_paths_lists_a_fan_of_ifs_under_the_complexity_limit(tmp_path, monk
     assert heavy_functions(["app"], 10) == []
     ranked = most_paths(measured_functions(["app"]))
     assert [(f.name, f.npath, f.complexity) for f in ranked] == [("fan", 256, 9), ("pair", 2, 2)]
+
+
+# Exits (#83): each explicit return and raise, plus one when the end of the body is reachable.
+EXITS = [
+    ("a single return is 1, not 2", body("return a"), 1),
+    ("straight-line code runs off the end: 1", body("g()"), 1),
+    ("a raise is an exit", body("raise ValueError(a)"), 1),
+    ("an early return and the end: 2", body("if a:", "    return 1", "g()"), 2),
+    (
+        "if and else both return: 2, the end is unreachable",
+        body("if a:", "    return 1", "else:", "    return 2"),
+        2,
+    ),
+    ("if without else: the end stays reachable", body("if a:", "    return 1"), 2),
+    (
+        "elif chain, every branch returns: 3",
+        body("if a:", "    return 1", "elif b:", "    return 2", "else:", "    raise ValueError"),
+        3,
+    ),
+    (
+        "a lambda's and a nested function's returns are theirs",
+        body("k = lambda: a", "def inner():", "    return b", "return k"),
+        1,
+    ),
+    (
+        "try returns, handler returns: 2",
+        body("try:", "    return g()", "except ValueError:", "    return None"),
+        2,
+    ),
+    (
+        "try returns, handler falls through: 2",
+        body("try:", "    return g()", "except ValueError:", "    pass"),
+        2,
+    ),
+    ("a return in finally always leaves", body("try:", "    g()", "finally:", "    return a"), 1),
+    (
+        "while True without break never runs off the end",
+        body("while True:", "    if a:", "        return 1"),
+        1,
+    ),
+    (
+        "while True with a break reaches what follows it",
+        body("while True:", "    if a:", "        break", "return 2"),
+        1,
+    ),
+    (
+        "a break in an inner loop does not leave the outer one",
+        body("while True:", "    for x in xs:", "        break", "    if a:", "        return 1"),
+        1,
+    ),
+    ("a for loop can run zero times", body("for x in xs:", "    return x"), 2),
+    (
+        "for/else returning, no break: the else always runs",
+        body("for x in xs:", "    g(x)", "else:", "    return a"),
+        1,
+    ),
+    (
+        "for/else returning, with a break: the end is reachable",
+        body("for x in xs:", "    if x:", "        break", "else:", "    return a"),
+        2,
+    ),
+    (
+        "match with a catch-all, every arm returns",
+        body("match a:", "    case 1:", "        return 1", "    case _:", "        return 2"),
+        2,
+    ),
+    (
+        "match without a catch-all runs on past it",
+        body("match a:", "    case 1:", "        return 1", "    case 2:", "        return 2"),
+        3,
+    ),
+    ("a guarded catch-all is not one", body("match a:", "    case x if x:", "        return 1"), 2),
+    ("with: its body's exits", body("with a:", "    return b"), 1),
+    ("a call that never returns is not modeled", body("sys.exit(1)"), 1),
+]
+
+
+@pytest.mark.parametrize("_label,source,expected", EXITS, ids=[label for label, *_ in EXITS])
+def test_exits_of_each_construct(_label, source, expected):
+    assert complexities(source)["f"].exits == expected
+
+
+def test_exits_never_fail_or_print_in_the_hook(repo, capsys):
+    setup, commit = repo
+    many = body(*[f"if a == {i}:\n        return {i}" for i in range(6)], "return -1")
+    setup({"app/a.py": body("return a")})
+    commit({"app/a.py": many})
+    code, out = run(capsys)
+    assert (code, "exits" in out) == (0, False)

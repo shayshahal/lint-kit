@@ -84,7 +84,7 @@ Never gates.
 
 | Check | Where | Why |
 | --- | --- | --- |
-| `structure_check.py --score` (scb-check verbosity, erosion, cognitive erosion) | run by hand | a benchmark signal for comparing two runs; it moves for reasons a diff cannot see, so it is deliberately not a pre-push step |
+| `structure_check.py --score` (scb-check verbosity, erosion, cognitive erosion; per-function nesting, NPath and exits) | run by hand | a benchmark signal for comparing two runs; it moves for reasons a diff cannot see, so it is deliberately not a pre-push step |
 
 ## False-positive limits
 

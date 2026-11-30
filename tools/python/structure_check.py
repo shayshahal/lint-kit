@@ -32,6 +32,8 @@ branch introduced, never on what was already there:
   deliberately broken, and reporting them would be advice to undo the fix. An `else` branch
   of `if TYPE_CHECKING:` does run, so imports there are edges like any other.
 
+Exits (each `return` and `raise`, plus a reachable end) are measured too, and only reported.
+
 --score is the other mode, and it never fails: it runs scb-check (uvx scb-check==0.2.0) and
 prints the two composites SlopCodeBench measures, verbosity and erosion, with what each is
 made of. A repo-wide score is not something one change should fail on, and it moves for
@@ -421,6 +423,100 @@ def npath_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return _npath_of_block(function.body)
 
 
+# Exits: the ways out of a function. Each explicit `return` and `raise` is one, plus one more
+# when control can also run off the end of the body. BAML counts that last one always; here it
+# is counted only when the end is reachable, so a function whose body is a single `return` has
+# one exit, not two. Reachability is read from the statements alone: a call that never returns
+# (`sys.exit()`, a `NoReturn` function), `assert False` and a context manager that swallows the
+# exception a `raise` in its body throws are not modeled, so each of those still counts the end.
+def _explicit_exits(node: ast.AST) -> int:
+    if isinstance(node, (ast.Lambda, *NESTED_SCOPES)):
+        return 0
+    own = 1 if isinstance(node, (ast.Return, ast.Raise)) else 0
+    return own + sum(_explicit_exits(child) for child in ast.iter_child_nodes(node))
+
+
+def _never_completes(statements: list[ast.stmt]) -> bool:
+    """Whether control can never run off the end of `statements`: one of them always leaves."""
+    return any(_always_leaves(statement) for statement in statements)
+
+
+def _breaks_out(statements: list[ast.stmt]) -> bool:
+    """Whether a `break` in `statements` leaves the loop they are the body of: one that is not
+    inside a loop of its own, or inside a nested function."""
+    for statement in statements:
+        for node in _walk_this_loop(statement):
+            if isinstance(node, ast.Break):
+                return True
+    return False
+
+
+def _walk_this_loop(node: ast.AST) -> Iterator[ast.AST]:
+    yield node
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.Lambda, *NESTED_SCOPES)):
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _walk_this_loop(child)
+
+
+def _try_always_leaves(node: ast.Try | ast.TryStar) -> bool:
+    """A `try` always leaves when its `finally` does, or when neither the protected path (body,
+    then `else`) nor any handler can complete."""
+    if _never_completes(node.finalbody):
+        return True
+    protected = _never_completes(node.body) or _never_completes(node.orelse)
+    return protected and all(_never_completes(handler.body) for handler in node.handlers)
+
+
+def _match_always_leaves(node: ast.Match) -> bool:
+    """Only with an arm that matches anything (`case _:` or a bare capture, unguarded) and no
+    arm that completes; without one, a subject no arm matches runs on past the `match`."""
+    catches_all = any(
+        case.guard is None
+        and isinstance(case.pattern, ast.MatchAs)
+        and case.pattern.pattern is None
+        for case in node.cases
+    )
+    return catches_all and all(_never_completes(case.body) for case in node.cases)
+
+
+def _loop_always_leaves(node: ast.For | ast.AsyncFor | ast.While) -> bool:
+    """Without a `break`, a loop ends only by its condition, and then its `else` runs; an endless
+    `while True:` does not end that way at all."""
+    if _breaks_out(node.body):
+        return False
+    endless = (
+        isinstance(node, ast.While)
+        and isinstance(node.test, ast.Constant)
+        and bool(node.test.value)
+    )
+    return endless or _never_completes(node.orelse)
+
+
+def _always_leaves(node: ast.stmt) -> bool:
+    """Whether `node` never lets control reach the statement after it."""
+    if isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    if isinstance(node, ast.If):
+        return _never_completes(node.body) and _never_completes(node.orelse)
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        return _loop_always_leaves(node)
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        return _try_always_leaves(node)
+    if isinstance(node, ast.Match):
+        return _match_always_leaves(node)
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return _never_completes(node.body)
+    return False
+
+
+def exits_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """The explicit `return`s and `raise`s, outside nested functions and lambdas, plus one when
+    the end of the body is reachable."""
+    explicit = sum(_explicit_exits(statement) for statement in function.body)
+    return explicit + (0 if _never_completes(function.body) else 1)
+
+
 @dataclass(frozen=True)
 class Measures:
     """What the walk measures for one function."""
@@ -431,6 +527,7 @@ class Measures:
     cognitive: int
     nesting: int
     npath: int
+    exits: int
 
 
 def measures_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Measures:
@@ -441,6 +538,7 @@ def measures_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Measures:
         cognitive=cognitive_of(function),
         nesting=nesting_of(function),
         npath=npath_of(function),
+        exits=exits_of(function),
     )
 
 
@@ -877,6 +975,7 @@ class MeasuredFunction:
     sloc: int
     nesting: int
     npath: int
+    exits: int
 
     @property
     def mass(self) -> float:
@@ -958,6 +1057,7 @@ def measured_functions(paths: list[str]) -> list[MeasuredFunction]:
                     function_sloc(code, measures.line, measures.end_line),
                     measures.nesting,
                     measures.npath,
+                    measures.exits,
                 )
             )
     return found
@@ -1077,7 +1177,7 @@ def score(paths: list[str]) -> int:
             heavy_among(functions, limit),
             lambda f: (
                 f"complexity {f.complexity}, nesting {f.nesting}, npath {shown(f.npath)}, "
-                f"{f.sloc} sloc"
+                f"exits {f.exits}, {f.sloc} sloc"
             ),
             f"more over {limit}",
         )

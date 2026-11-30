@@ -19,6 +19,9 @@ notes, and `test/version.test.js` fails until the two agree.
   gated like nesting. `--score` adds it to each heavy function and lists the functions with the
   most paths. The mapping from Python constructs to PMD's cases is in
   [docs/structure.md](docs/structure.md#npath).
+- **Exits in `--score`** (#83): each heavy function's `return`s and `raise`s, plus one when its
+  end is reachable. Reported only. Fan-in and fan-out, the other half of #83, are not measured:
+  on JewelryX's backend only 23% of functions would get a known number without type inference.
 
 ## 0.6.1
 
