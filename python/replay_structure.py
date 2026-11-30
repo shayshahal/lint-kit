@@ -167,6 +167,62 @@ def print_measure(
     print(f"{named(worsened, measure)}\n")
 
 
+# The two gated measures, and whether each keeps the "already over and grew" case, as
+# structure_check.complexity_regressions gates them.
+GATED = (("complexity", True), ("cognitive", False))
+
+
+def fails(change: FunctionChange, measure: str, limit: int, step: int, over_grew: bool) -> bool:
+    """Whether the gate fails `change` on `measure` when a worsening of up to `step` is
+    tolerated. A new function over the limit has no base to grow from, so no step applies."""
+    was, now = change.value(measure)
+    if now <= limit:
+        return False
+    if was is None:
+        return True
+    if was <= limit or over_grew:
+        return now - was > step
+    return False
+
+
+def failing(merges: list[Merge], limit: int, step: int, measures=GATED) -> list[Merge]:
+    return [
+        merge
+        for merge in merges
+        if any(
+            fails(change, measure, limit, step, over_grew)
+            for change in merge.changes
+            for measure, over_grew in measures
+        )
+    ]
+
+
+def print_tolerance(merges: list[Merge], limit: int, steps: list[int]) -> None:
+    """Per step: how many merges the complexity gate fails, per measure and together, and which
+    of step 0's failures each step lets through, named."""
+    print(f"## Tolerance over {len(merges)} merges that changed a function (limit {limit})\n")
+    print("| step | complexity fails | cognitive fails | either fails | passes that failed at 0 |")
+    print("| ---: | ---: | ---: | ---: | --- |")
+    for step in steps:
+        per = [len(failing(merges, limit, step, (gate,))) for gate in GATED]
+        let_through = [
+            f"{merge.sha}: "
+            + ", ".join(
+                f"{change.path.rsplit('/', 1)[-1]} {change.name} {measure} "
+                f"{change.value(measure)[0]}→{change.value(measure)[1]}"
+                for change in merge.changes
+                for measure, over_grew in GATED
+                if fails(change, measure, limit, 0, over_grew)
+                and not fails(change, measure, limit, step, over_grew)
+            )
+            for merge in merges
+        ]
+        named = "; ".join(entry for entry in let_through if not entry.endswith(": ")) or "-"
+        either = len(failing(merges, limit, step))
+        print(f"| {step} | {per[0]} | {per[1]} | {either} | {named} |")
+    print()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--repo", type=pathlib.Path, required=True)
@@ -179,6 +235,11 @@ def main() -> int:
         default=[],
         help="measure=a,b,c; once per measure, the defaults for the rest",
     )
+    parser.add_argument(
+        "--steps",
+        help="a,b,c: replay the complexity gate tolerating each worsening step instead",
+    )
+    parser.add_argument("--limit", type=int, default=10, help="max-complexity, for --steps")
     args = parser.parse_args()
     scope = f"{args.folder}/{args.scope}".removesuffix("/.")
     ceilings = dict(DEFAULT_CEILINGS)
@@ -190,6 +251,9 @@ def main() -> int:
     shas = merges_touching(args.repo, args.folder, args.merges)
     merges = [merge for sha in shas if (merge := measure_merge(args.repo, sha, scope)).changes]
     print(f"# {scope} at {head}: the last {len(shas)} merges touching {args.folder}\n")
+    if args.steps:
+        print_tolerance(merges, args.limit, [int(step) for step in args.steps.split(",")])
+        return 0
     for measure, values in ceilings.items():
         print_measure(measure, distribution(args.repo, scope, measure), merges, values)
     return 0

@@ -25,6 +25,11 @@ notes, and `test/version.test.js` fails until the two agree.
 - **`structure_check.py --report --base <branch>`** (#85): one markdown table for a reviewer,
   every function the branch changed, base to head on each measure, worst first and byte-stable;
   one sentence when nothing got more complex. It always exits 0, and no hook runs it.
+- **No tolerance band for the structure gate** (#84). Replayed over JewelryX's last 22 backend
+  merges, a step of 1 to 3 would have passed 1 or 2 more of them, and only by letting functions
+  already at complexity 17 to 23 grow further. Every worsening still fails; the replay is in
+  [docs/structure.md](docs/structure.md#no-tolerance-band). `docs/enforcement.md` now says that
+  the structure limits in `pyproject.toml` are not guarded by the policy guard.
 
 ## 0.6.1
 
