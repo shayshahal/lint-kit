@@ -30,6 +30,13 @@ notes, and `test/version.test.js` fails until the two agree.
   already at complexity 17 to 23 grow further. Every worsening still fails; the replay is in
   [docs/structure.md](docs/structure.md#no-tolerance-band). `docs/enforcement.md` now says that
   the structure limits in `pyproject.toml` are not guarded by the policy guard.
+- **[docs/contributing.md](docs/contributing.md)** (#76): how to add a rule, from the README's
+  Develop section.
+- **Svelte Doctor, evaluated and not integrated** (#73, with the no-go for #74 and #75):
+  [docs/svelte-doctor.md](docs/svelte-doctor.md). Its unnecessary-`$derived` rule was wrong on
+  all 137 findings in JewelryX's apps, and its suggested fix freezes a prop. lint-kit already
+  fails that fix through the Svelte compiler, and `test/svelte-doctor-controls.test.js` keeps it
+  that way.
 
 ## 0.6.1
 

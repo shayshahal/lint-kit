@@ -1,0 +1,18 @@
+{
+	"name": "svelte-doctor-controls",
+	"private": true,
+	"type": "module",
+	"description": "The #73 controls: what Svelte Doctor reports, and what the components actually do. See README.md.",
+	"scripts": {
+		"doctor": "svelte-doctor check src/Control.svelte --json --no-cache --fail-on never",
+		"behavior": "vitest run"
+	},
+	"devDependencies": {
+		"@sveltejs/vite-plugin-svelte": "6.2.4",
+		"jsdom": "26.1.0",
+		"svelte": "5.59.2",
+		"svelte-doctor": "0.4.3",
+		"vite": "7.3.8",
+		"vitest": "3.2.7"
+	}
+}
