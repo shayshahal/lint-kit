@@ -286,6 +286,45 @@ called through `self` or through a service object. A column of "unknown" on most
 signal, so neither is printed. `python/probe_call_resolution.py <project> <package>` reproduces
 the count.
 
+### The report, for a reviewer
+
+```
+$ python tools/python/structure_check.py --report --base origin/dev app
+40 of 64 changed function(s) got more complex since origin/dev (29ea3d0a1).
+
+| Function | Complexity | Cognitive | Nesting | NPath | Exits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `app/api/v1/endpoints/settings_commissions.py:113` get_my_commission_rates | 5 → 7 | 15 → 28 | 2 → 3 | 14 → 218 | 1 |
+| `app/services/commission_service.py:557` CommissionService.buyer_terms_for (new) | 4 | 10 | 1 | 20 | 3 |
+| `app/api/v1/endpoints/admin_commissions.py:146` update_commission_settings | 4 → 6 | 4 → 10 | 2 → 3 | 6 → 12 | 1 |
+...
+```
+
+That is a real JewelryX branch, the one that merged as `6f7f1f587`. The hook prints a line only
+for what fails or is advisory; `--report` prints one block over every function the branch
+changed, base to head on each measure, so a reviewer or an agent can read the branch's effect in
+one place.
+
+- **Which functions.** Every function in the `.py` files the branch changed that is new, or
+  holds a line the branch added, changed or deleted. A function the branch did not touch never
+  appears, even in a file it changed, and neither does an untouched file. A deleted function has
+  no row. Functions are matched with their base selves by name (`Class.method`), so a renamed
+  one is new.
+- **Cells.** `5 → 7` when the measure changed, the one value when it did not, and the head value
+  for a function marked `(new)`. Values of a million or more print as `1.1e43`.
+- **Order.** Worst first: by how much cognitive complexity grew, then complexity, nesting and
+  NPath, each largest first, with a new function counted as growing from 0. Ties fall back to
+  path, line and name, so the same tree and the same base print the same bytes. The functions
+  that got simpler sit at the bottom.
+- **Clean.** When no function got more complex on any of those four measures, it prints one
+  sentence and no table: `No function got more complex since origin/dev (29ea3d0a1).`
+
+It exits 0 either way, and 2 only for what the check itself cannot run on, such as a base that
+does not resolve. It has no limit: it reports and never gates. No hook runs it and `init` installs
+nothing for it; it posts nothing anywhere. Markdown on stdout, for the adopter to pipe where they
+like. Taking 2 seconds on that branch, it reads only the changed files at the merge-base and in
+the working tree.
+
 ### The scores, reported and never gated
 
 ```

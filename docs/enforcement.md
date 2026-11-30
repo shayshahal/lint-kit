@@ -84,6 +84,7 @@ Never gates.
 
 | Check | Where | Why |
 | --- | --- | --- |
+| `structure_check.py --report --base <branch>` (each changed function's measures, base to head, as markdown) | run by hand, or piped wherever the adopter wants it | a reviewer's view of the branch; it exits 0 whatever the numbers say, and the gate stays the hook |
 | `structure_check.py --score` (scb-check verbosity, erosion, cognitive erosion; per-function nesting, NPath and exits) | run by hand | a benchmark signal for comparing two runs; it moves for reasons a diff cannot see, so it is deliberately not a pre-push step |
 
 ## False-positive limits

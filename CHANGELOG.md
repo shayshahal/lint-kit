@@ -22,6 +22,9 @@ notes, and `test/version.test.js` fails until the two agree.
 - **Exits in `--score`** (#83): each heavy function's `return`s and `raise`s, plus one when its
   end is reachable. Reported only. Fan-in and fan-out, the other half of #83, are not measured:
   on JewelryX's backend only 23% of functions would get a known number without type inference.
+- **`structure_check.py --report --base <branch>`** (#85): one markdown table for a reviewer,
+  every function the branch changed, base to head on each measure, worst first and byte-stable;
+  one sentence when nothing got more complex. It always exits 0, and no hook runs it.
 
 ## 0.6.1
 

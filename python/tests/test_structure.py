@@ -1255,3 +1255,118 @@ def test_exits_never_fail_or_print_in_the_hook(repo, capsys):
     commit({"app/a.py": many})
     code, out = run(capsys)
     assert (code, "exits" in out) == (0, False)
+
+
+# The reviewer report (#85).
+def report_of(capsys, *paths: str) -> tuple[int, str]:
+    code = main(["--report", "--base", "main", *paths])
+    return code, capsys.readouterr().out
+
+
+def merge_base_of_main() -> str:
+    done = subprocess.run(
+        ["git", "merge-base", "HEAD", "main"], capture_output=True, text=True, check=True
+    )
+    return done.stdout.strip()[:9]
+
+
+HEADER = (
+    "| Function | Complexity | Cognitive | Nesting | NPath | Exits |\n"
+    "| --- | ---: | ---: | ---: | ---: | ---: |\n"
+)
+
+
+def test_the_report_lists_each_changed_function_worst_first(repo, capsys):
+    setup, commit = repo
+    untouched = "def still():\n    return 0\n\n\n"
+    setup({"app/a.py": untouched + nested("deeper", 1) + branchy("simpler", 3), "app/b.py": ""})
+    commit({"app/a.py": untouched + nested("deeper", 3) + branchy("simpler", 1)})
+    code, out = report_of(capsys)
+    assert code == 0
+    assert out == (
+        f"1 of 2 changed function(s) got more complex since main ({merge_base_of_main()}).\n\n"
+        + HEADER
+        + "| `app/a.py:5` deeper | 2 → 4 | 1 → 6 | 1 → 3 | 2 → 4 | 2 |\n"
+        + "| `app/a.py:12` simpler | 4 → 2 | 3 → 1 | 1 | 8 → 2 | 4 → 2 |\n"
+    )
+
+
+def test_the_report_is_byte_identical_on_a_second_run(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": ""})
+    commit({"app/a.py": nested("one", 2) + nested("two", 2) + branchy("three", 2)})
+    first = report_of(capsys)
+    assert first == report_of(capsys)
+
+
+def test_equal_growth_is_ordered_by_path_then_line(repo, capsys):
+    """The documented tiebreak: the same growth on every measure falls back to path, line, name."""
+    setup, commit = repo
+    setup({"app/b.py": "", "app/a.py": ""})
+    commit({"app/b.py": nested("first_in_b", 2), "app/a.py": nested("y", 1) + nested("x", 2)})
+    _, out = report_of(capsys)
+    rows = [line.split("`")[1] for line in out.splitlines() if line.startswith("| `")]
+    assert rows == ["app/a.py:6", "app/b.py:1", "app/a.py:1"]
+
+
+def test_a_branch_that_made_nothing_worse_prints_one_sentence(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": branchy("simpler", 3)})
+    commit({"app/a.py": branchy("simpler", 1)})
+    assert report_of(capsys) == (
+        0,
+        f"No function got more complex since main ({merge_base_of_main()}).\n",
+    )
+
+
+def test_a_branch_with_no_python_changes_prints_the_sentence(repo, capsys):
+    setup, commit = repo
+    setup({"app/a.py": branchy("f", 3)})
+    commit({"README.md": "docs\n"})
+    code, out = report_of(capsys)
+    assert (code, out.startswith("No function got more complex since main (")) == (0, True)
+
+
+def test_a_function_the_branch_only_deleted_lines_from_is_reported(repo, capsys):
+    """`f` only loses two lines: a `-U0` hunk with no new-side lines. It is still a changed
+    function, so it gets a row beside `g`, the one that got worse."""
+    setup, commit = repo
+    trimmed = "def f(x):\n    y = x\n    if y:\n        return 1\n    return 0\n\n\n"
+    setup({"app/a.py": trimmed + nested("g", 1)})
+    commit({"app/a.py": "def f(x):\n    y = x\n    return 0\n\n\n" + nested("g", 2)})
+    code, out = report_of(capsys)
+    assert code == 0
+    assert "| `app/a.py:6` g | 2 → 3 |" in out
+    assert "| `app/a.py:1` f | 2 → 1 | 1 → 0 | 1 → 0 | 2 → 1 | 2 → 1 |" in out
+
+
+def test_a_function_outside_the_lines_the_branch_touched_is_left_out(repo, capsys, tmp_path):
+    setup, commit = repo
+    setup({"app/a.py": nested("kept", 3) + nested("edited", 1)})
+    commit({"app/a.py": nested("kept", 3) + nested("edited", 2)})
+    _, out = report_of(capsys)
+    assert "edited" in out and "kept" not in out
+
+
+def test_the_report_prints_a_unicode_path_and_a_crlf_file_plainly(repo, capsys, tmp_path):
+    setup, commit = repo
+    setup({"app/keep.py": ""})
+    (tmp_path / "app").mkdir(exist_ok=True)
+    (tmp_path / UNICODE_PATH).write_bytes(nested("café_rule", 2).replace("\n", "\r\n").encode())
+    subprocess.run(["git", "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "crlf"], check=True, capture_output=True)
+    _, out = report_of(capsys)
+    assert f"| `{UNICODE_PATH}:1` café_rule (new) | 3 | 3 | 2 | 3 | 2 |" in out
+    assert "\\3" not in out and "\r" not in out
+
+
+def test_the_report_cannot_be_combined_with_score(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["--report", "--score", "app"])
+    assert stopped.value.code == 2
+
+
+def test_the_report_with_an_unknown_base_cannot_run(repo, capsys):
+    setup, _ = repo
+    setup({"app/a.py": ""})
+    assert main(["--report", "--base", "origin/nowhere"]) == 2

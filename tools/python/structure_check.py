@@ -1,6 +1,7 @@
 """Fail when a branch makes its Python worse than it was at its base.
 
     python structure_check.py --base origin/dev [path ...]
+    python structure_check.py --report --base origin/dev [path ...]
     python structure_check.py --score [path ...]
 
 Compares the working tree with the merge-base of HEAD and --base, and fails only on what the
@@ -33,6 +34,9 @@ branch introduced, never on what was already there:
   of `if TYPE_CHECKING:` does run, so imports there are edges like any other.
 
 Exits (each `return` and `raise`, plus a reachable end) are measured too, and only reported.
+
+--report prints every function the branch changed, base to head on each measure, as one markdown
+table for a reviewer, worst first; one sentence when nothing got more complex. It exits 0.
 
 --score is the other mode, and it never fails: it runs scb-check (uvx scb-check==0.2.0) and
 prints the two composites SlopCodeBench measures, verbosity and erosion, with what each is
@@ -172,8 +176,13 @@ def name_status_entries(out: str) -> Iterator[tuple[str, str, str]]:
         yield status[0], old, next(fields) if status[0] in "RC" else old
 
 
-def added_lines(merge_base: str, paths: list[str]) -> dict[str, set[int]]:
-    """Path -> the line numbers the branch added or changed in it."""
+def added_lines(
+    merge_base: str, paths: list[str], *, with_deletions: bool = False
+) -> dict[str, set[int]]:
+    """Path -> the line numbers the branch added or changed in it.
+
+    `with_deletions` also marks the two lines either side of a hunk that only deleted lines
+    (`@@ -10,3 +9,0 @@`), so a function the branch only removed lines from counts as touched."""
     out = git("diff", "-U0", "--relative", merge_base, "--", *paths)
     added: dict[str, set[int]] = {}
     lines: set[int] = set()
@@ -184,9 +193,17 @@ def added_lines(merge_base: str, paths: list[str]) -> dict[str, set[int]]:
                 name = name[2:]
             lines = set() if name == "/dev/null" else added.setdefault(name, set())
         elif line.startswith("@@"):
-            start, _, count = line.split(" ")[2][1:].partition(",")
-            lines.update(range(int(start), int(start) + int(count or 1)))
+            lines.update(hunk_lines(line, with_deletions))
     return added
+
+
+def hunk_lines(header: str, with_deletions: bool) -> range:
+    """The new-side lines a `-U0` hunk header (`@@ -a,b +c,d @@`) covers. A hunk that only
+    deleted (`d` is 0) covers none, or, `with_deletions`, the lines either side of the gap."""
+    start, _, count = header.split(" ")[2][1:].partition(",")
+    if with_deletions and count == "0":
+        return range(int(start), int(start) + 2)
+    return range(int(start), int(start) + int(count or 1))
 
 
 def complexity_of(node: ast.AST) -> int:
@@ -658,6 +675,28 @@ def advisory_or_gated(
     return [Regression(where, f"{measure} {shown(was)} → {shown(now)}, advisory", advisory=True)]
 
 
+@dataclass(frozen=True)
+class FunctionChange:
+    """One function in a file the branch changed: its measures at base (None when it is new)
+    and now."""
+
+    path: str
+    name: str
+    was: Measures | None
+    now: Measures
+
+
+def function_changes(merge_base: str, files: list[tuple[str | None, str]]) -> list[FunctionChange]:
+    """Every function in the changed files, measured at the merge-base and in the working tree.
+    A function is matched with its base self by name (`Class.method`), so a renamed one is new."""
+    found = []
+    for old_path, path in files:
+        before = complexities(git("show", f"{merge_base}:./{old_path}")) if old_path else {}
+        after = complexities(pathlib.Path(path).read_text(encoding="utf-8"))
+        found += [FunctionChange(path, name, before.get(name), now) for name, now in after.items()]
+    return found
+
+
 def complexity_regressions(
     merge_base: str,
     files: list[tuple[str | None, str]],
@@ -675,31 +714,28 @@ def complexity_regressions(
     that introduces a deeply nested function rather than the number chosen.
     """
     found = []
-    for old_path, path in files:
-        before = complexities(git("show", f"{merge_base}:./{old_path}")) if old_path else {}
-        after = complexities(pathlib.Path(path).read_text(encoding="utf-8"))
-        for name, now in after.items():
-            was = before.get(name)
-            where = f"{path}:{now.line} {name}:"
-            found += measure_regressions(
-                where, "complexity", was.complexity if was else None, now.complexity, limit
-            )
-            found += measure_regressions(
+    for change in function_changes(merge_base, files):
+        was, now = change.was, change.now
+        where = f"{change.path}:{now.line} {change.name}:"
+        found += measure_regressions(
+            where, "complexity", was.complexity if was else None, now.complexity, limit
+        )
+        found += measure_regressions(
+            where,
+            "cognitive complexity",
+            was.cognitive if was else None,
+            now.cognitive,
+            limit,
+            already_over_grew=False,
+        )
+        for measure, limit_of_measure in optional_limits.items():
+            found += advisory_or_gated(
                 where,
-                "cognitive complexity",
-                was.cognitive if was else None,
-                now.cognitive,
-                limit,
-                already_over_grew=False,
+                measure,
+                getattr(was, measure) if was else None,
+                getattr(now, measure),
+                limit_of_measure,
             )
-            for measure, limit_of_measure in optional_limits.items():
-                found += advisory_or_gated(
-                    where,
-                    measure,
-                    getattr(was, measure) if was else None,
-                    getattr(now, measure),
-                    limit_of_measure,
-                )
     return found
 
 
@@ -1268,6 +1304,74 @@ def check(base: str, paths: list[str]) -> int:
     return 0
 
 
+REPORT_MEASURES = (
+    ("complexity", "Complexity"),
+    ("cognitive", "Cognitive"),
+    ("nesting", "Nesting"),
+    ("npath", "NPath"),
+    ("exits", "Exits"),
+)
+# Worst first: the measures in this order, by how much each grew, then path, line and name, so
+# the same tree and base always print the same bytes. A new function grew from 0.
+RANKED_BY = ("cognitive", "complexity", "nesting", "npath")
+
+
+def growth(change: FunctionChange, measure: str) -> int:
+    was = getattr(change.was, measure) if change.was else 0
+    return getattr(change.now, measure) - was
+
+
+def touched(change: FunctionChange, lines: dict[str, set[int]]) -> bool:
+    """New, or holding a line the branch added, changed or deleted."""
+    span = range(change.now.line, change.now.end_line + 1)
+    return change.was is None or not lines.get(change.path, set()).isdisjoint(span)
+
+
+def report_cell(change: FunctionChange, measure: str) -> str:
+    now = shown(getattr(change.now, measure))
+    if change.was is None or getattr(change.was, measure) == getattr(change.now, measure):
+        return now
+    return f"{shown(getattr(change.was, measure))} → {now}"
+
+
+def report_row(change: FunctionChange) -> str:
+    where = f"{change.path}:{change.now.line}".replace("|", "\\|")
+    name = change.name + (" (new)" if change.was is None else "")
+    cells = " | ".join(report_cell(change, measure) for measure, _ in REPORT_MEASURES)
+    return f"| `{where}` {name} | {cells} |"
+
+
+def report(base: str, paths: list[str]) -> int:
+    """One markdown block for a reviewer: every function the branch changed, base to head on
+    each measure, worst first. Never a gate: it exits 0 whatever the numbers say."""
+    merge_base = git("merge-base", "HEAD", base).strip()
+    since = f"since {base} ({merge_base[:9]})"
+    lines = added_lines(merge_base, paths, with_deletions=True)
+    changes = [
+        change
+        for change in function_changes(merge_base, changed_python(merge_base, paths))
+        if touched(change, lines)
+    ]
+    worse = [c for c in changes if any(growth(c, measure) > 0 for measure in RANKED_BY)]
+    if not worse:
+        print(f"No function got more complex {since}.")
+        return 0
+    changes.sort(
+        key=lambda c: (
+            *(-growth(c, measure) for measure in RANKED_BY),
+            c.path,
+            c.now.line,
+            c.name,
+        )
+    )
+    print(f"{len(worse)} of {len(changes)} changed function(s) got more complex {since}.\n")
+    print(f"| Function | {' | '.join(title for _, title in REPORT_MEASURES)} |")
+    print(f"| --- |{' ---: |' * len(REPORT_MEASURES)}")
+    for change in changes:
+        print(report_row(change))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="structure_check.py", description=__doc__.split("\n")[0])
     mode = parser.add_mutually_exclusive_group()
@@ -1277,11 +1381,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="report scb-check's verbosity and erosion for the paths, and exit 0",
     )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="with --base: print the changed functions' measures as markdown, and exit 0",
+    )
     parser.add_argument("paths", nargs="*", default=["."], help="folders to check")
     args = parser.parse_args(argv)
+    if args.report and args.score:
+        parser.error("--report compares with --base; it cannot be combined with --score")
     try:
         if args.score:
             return score(args.paths)
+        if args.report:
+            return report(args.base, args.paths)
         return check(args.base, args.paths)
     except StructureError as error:
         print(f"structure-check: {error}", file=sys.stderr)
