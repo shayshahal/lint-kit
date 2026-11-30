@@ -13,6 +13,23 @@ notes, and `test/version.test.js` fails until the two agree.
   or one that crossed it. `--score` adds the depth to each heavy function and lists the deepest
   functions at any complexity. The mapping is in
   [docs/structure.md](docs/structure.md#nesting-depth).
+- **NPath in the Python structure check** (#81): the acyclic paths through each function, as PMD
+  counts them, so eight `if`s in a row read as 256 paths rather than complexity 9. It prints
+  nothing in the hook and fails nothing unless the project declares `max-npath`, and is then
+  gated like nesting. `--score` adds it to each heavy function and lists the functions with the
+  most paths. The mapping from Python constructs to PMD's cases is in
+  [docs/structure.md](docs/structure.md#npath).
+- **Exits in `--score`** (#83): each heavy function's `return`s and `raise`s, plus one when its
+  end is reachable. Reported only. Fan-in and fan-out, the other half of #83, are not measured:
+  on JewelryX's backend only 23% of functions would get a known number without type inference.
+- **`structure_check.py --report --base <branch>`** (#85): one markdown table for a reviewer,
+  every function the branch changed, base to head on each measure, worst first and byte-stable;
+  one sentence when nothing got more complex. It always exits 0, and no hook runs it.
+- **No tolerance band for the structure gate** (#84). Replayed over JewelryX's last 22 backend
+  merges, a step of 1 to 3 would have passed 1 or 2 more of them, and only by letting functions
+  already at complexity 17 to 23 grow further. Every worsening still fails; the replay is in
+  [docs/structure.md](docs/structure.md#no-tolerance-band). `docs/enforcement.md` now says that
+  the structure limits in `pyproject.toml` are not guarded by the policy guard.
 
 ## 0.6.1
 

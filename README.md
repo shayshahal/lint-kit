@@ -97,7 +97,8 @@ project's folder (`eslint-admin`, `svelte-check-shop`).
   workspace root (or in each JS project without a workspace), `tools/python/structure_check.py`
   in each Python project, which fails on a new complex function, new duplication or an import
   cycle the branch introduced. `--score` reports the verbosity and erosion composites
-  SlopCodeBench records its results with, and never fails. The base comes from `--base`, else the `origin/<branch>...HEAD`
+  SlopCodeBench records its results with, and never fails; `--report --base <branch>` prints the
+  functions the branch changed as a markdown table for a reviewer, and never fails. The base comes from `--base`, else the `origin/<branch>...HEAD`
   lefthook's pre-push `files` diffs against, else `origin/HEAD`. `init` adds `fallow` and `jscpd`
   as dev dependencies, and `mccabe` to a Python project without flake8. A fallow root without a
   fallow config gets a `.fallowrc.json`, and `package.json` gets a `structure:brief` script:
